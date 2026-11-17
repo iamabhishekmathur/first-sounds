@@ -3,7 +3,7 @@
 // syncing between devices.
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { setup, newPage, url, open, seed, holdGate, answerRound, hist, GROUP1, FAMILY_CODE } from './helpers.mjs';
+import { setup, newPage, url, open, seed, holdGate, answerRound, hist, playLesson, GROUP1, FAMILY_CODE } from './helpers.mjs';
 
 let env;
 before(async () => { env = await setup(); });
@@ -20,9 +20,10 @@ const ON = { on: true, at: 5 };
 const screenName = (page) => page.getAttribute('#app > section', 'data-screen');
 
 /** A device ready to read: sounds solid in See it, the given words recorded, the override on. */
-async function reader(words, { params = {}, blend = ON, settings = { speakWords: true, roundsPerSession: 4 }, ctx = {} } = {}) {
+// A 5-minute lesson (one block) of 4 rounds (?blockRounds=4).
+async function reader(words, { params = {}, blend = ON, settings = { speakWords: true, lessonMinutes: 5 }, ctx = {} } = {}) {
   const d = await newPage(env, ctx);
-  const href = url(env, { seed: 3, today: TODAY, ...params });
+  const href = url(env, { seed: 3, today: TODAY, blockRounds: 4, ...params });
   await open(d.page, href);
   await seed(d.page, {
     recordings: [...SOUNDS, ...words.map((w) => `w:${w}`)], progress: { s1: solid(SOUNDS), s2: solid(SOUNDS) },
@@ -164,10 +165,12 @@ test('a full reading round by touch: slide, the lights in order, say it fast, th
 });
 
 test('a word without a picture: blend and the fast version, no picture check, marked practised', async () => {
-  const { page, errors, context } = await reader(['mat']);
+  // Two words without a picture (a stage needs 2 targets to have blocks or turns of its own).
+  const { page, errors, context } = await reader(['mat', 'sat']);
   await page.tap('[data-testid="play"]');
   assert.ok(await untilReading(page));
-  assert.equal(await page.getAttribute('[data-screen="round"]', 'data-word'), 'mat');
+  const w = await page.getAttribute('[data-screen="round"]', 'data-word');
+  assert.ok(['mat', 'sat'].includes(w), w);
   assert.equal(await page.getAttribute('[data-screen="round"]', 'data-check'), '0');
   await page.tap('[data-testid="go"]');
   await page.waitForSelector('[data-phase="blended"]', { timeout: 5000 });
@@ -179,7 +182,7 @@ test('a word without a picture: blend and the fast version, no picture check, ma
   assert.equal(await page.locator('.read-choices .choice').count(), 0);
   await page.waitForSelector('[data-screen="round"]:not([data-stage="3"]), [data-screen="done"]', { timeout: 5000 });
   const st = await page.evaluate(() => ({ p: globalThis.__fsApp.progress.s3, s: globalThis.__fsApp.sessions[0] }));
-  assert.deepEqual(st.p['w:mat'].map((r) => [r.c, r.p]), [[0, 1]], 'practised, not right or wrong');
+  assert.deepEqual(st.p[`w:${w}`].map((r) => [r.c, r.p]), [[0, 1]], 'practised, not right or wrong');
   assert.equal(st.s.practised, 1);
   assert.deepEqual(errors, []);
   await context.close();
@@ -325,9 +328,9 @@ test('the Learning path: at the start, and after seeded progress; the compact pa
   await context.close();
 });
 
-test('migration: an old local store (no reading, settings never changed) loads without loss and gets 10 rounds', async () => {
+test('migration: an old local store (no reading, settings never changed) loads without loss and gets a 15-minute lesson', async () => {
   const { page, errors, context } = await newPage(env);
-  const href = url(env, { seed: 2, today: TODAY });
+  const href = url(env, { seed: 2, today: TODAY, blockRounds: 3, breakMs: 300 });
   await open(page, href);
   // What the previous version stored: progress without s3, old default settings, no meta, no blend.
   const old = { s1: { m: [{ c: 1, d: '2026-11-08' }, { c: 0, d: '2026-11-09', id: 'k1', t: 5 }] }, s2: { m: [{ c: 1, d: '2026-11-09' }] } };
@@ -345,21 +348,21 @@ test('migration: an old local store (no reading, settings never changed) loads w
   assert.equal(app.p.s1.m[1].id, 'k1');
   assert.equal(app.p.s2.m.length, 1);
   assert.deepEqual(app.p.s3, {});
-  assert.deepEqual(app.set, { speakWords: false, roundsPerSession: 10 }, 'never changed: the new default; speech choice kept');
+  assert.deepEqual(app.set, { speakWords: false, lessonMinutes: 15, quickSounds: 'auto', quickReading: 'auto' }, 'never changed: the new default; speech choice kept');
   assert.equal(app.r.length, 1);
   assert.equal(app.s.length, 1);
   assert.equal(app.b, null);
-  // A session is now 10 rounds; nothing old is lost.
+  // A lesson is now 15 minutes: 3 blocks (3 rounds each here) with 2 wiggle breaks; nothing old is lost.
   await page.tap('[data-testid="play"]');
-  for (let i = 0; i < 10; i++) { await page.waitForSelector('[data-screen="round"]:not(.resolved)'); await answerRound(page); }
-  await page.waitForSelector('[data-screen="done"]');
+  const played = await playLesson(page);
+  assert.deepEqual([played.rounds, played.breaks, played.end], [9, 2, 'done']);
   const st = await page.evaluate(() => globalThis.__fsApp.store.getKV('progress'));
   assert.equal(st.s1.m.filter((r) => r.d < TODAY).length, 2);
   assert.equal(st.s2.m.filter((r) => r.d < TODAY).length, 1);
   // A setting the parent did change is kept.
-  await page.evaluate(async () => { const a = globalThis.__fsApp; a.settings.roundsPerSession = 15; await a.save('settings'); });
+  await page.evaluate(async () => { const a = globalThis.__fsApp; a.settings.lessonMinutes = 20; await a.save('settings'); });
   await open(page, href);
-  assert.equal(await page.evaluate(() => globalThis.__fsApp.settings.roundsPerSession), 15);
+  assert.equal(await page.evaluate(() => globalThis.__fsApp.settings.lessonMinutes), 20);
   assert.deepEqual(errors, []);
   await context.close();
 });
@@ -379,7 +382,7 @@ test('migration: an old server doc (no reading, old default) syncs to a new devi
   await page.waitForSelector('[data-testid="sync-status"][data-status="synced"]');
   const local = await page.evaluate(() => ({ p: globalThis.__fsApp.progress, set: globalThis.__fsApp.settings }));
   assert.deepEqual(local.p.s1.m.find((r) => r.id === 'o1'), oldDoc.progress.s1.m[0]);
-  assert.equal(local.set.roundsPerSession, 10, 'the old default, never changed: now 10');
+  assert.equal(local.set.lessonMinutes, 15, 'the old default, never changed: now a 15-minute lesson');
   await page.tap('[data-testid="back-to-child"]');
   await page.tap('[data-testid="play"]');
   assert.ok(await untilReading(page));
@@ -388,7 +391,9 @@ test('migration: an old server doc (no reading, old default) syncs to a new devi
   await page.tap('[data-testid="say-fast"]');
   await page.waitForSelector('.read-choices:not([hidden]) .choice');
   await page.tap('.read-choices .choice[data-correct="1"]');
-  await page.waitForSelector('[data-screen="round"]:not([data-stage="3"]), [data-screen="done"]', { timeout: 5000 });
+  await page.waitForFunction(() => !document.querySelector('.round.resolved'), null, { timeout: 6000 });
+  // Progress is pushed at block ends, or when the parent area opens (as here).
+  await holdGate(page);
   const end = Date.now() + 8000;
   let doc;
   for (;;) {
@@ -401,10 +406,11 @@ test('migration: an old server doc (no reading, old default) syncs to a new devi
   assert.deepEqual(doc.progress.s1.s.find((r) => r.id === 'o3'), oldDoc.progress.s1.s[0]);
   assert.deepEqual(doc.progress.s2.m.find((r) => r.id === 'o2'), oldDoc.progress.s2.m[0]);
   assert.deepEqual(doc.readiness, oldDoc.readiness);
-  assert.ok(doc.sessions.some((s) => s.id === 'S0'));
+  // The old session (its times are in 1970) is kept raw or, being older than 30 days, rolled up into the daily aggregates.
+  assert.ok(doc.sessions.some((s) => s.id === 'S0') || (doc.lessonDays['2026-11-09'] || [])[0] === 1);
   assert.deepEqual(doc.blendOverride, ON, 'the override reached the server');
   assert.equal(Object.values(doc.progress.s3).flat()[0].c, 1);
-  assert.equal(doc.settings.roundsPerSession, 10);
+  assert.equal(doc.settings.lessonMinutes, 15);
   assert.deepEqual(errors, []);
   await context.close();
 });

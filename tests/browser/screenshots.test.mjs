@@ -27,8 +27,10 @@ async function freshWithRecordings(env, opts, params, state) {
 
 async function untilMode(page, mode, max = 30) {
   for (let i = 0; i < max; i++) {
-    await page.waitForSelector('[data-screen="round"], [data-screen="done"]');
-    if (await page.getAttribute('[data-screen]', 'data-screen') === 'done') await page.tap('[data-testid="play-again"]', { timeout: 5000 });
+    await page.waitForSelector('[data-screen="round"], [data-screen="done"], [data-screen="break"]');
+    const sc = await page.getAttribute('[data-screen]', 'data-screen');
+    if (sc === 'break') await page.tap('[data-testid="break-skip"]');
+    else if (sc === 'done') await page.tap('[data-testid="play-again"]', { timeout: 5000 });
     else if (await page.getAttribute('[data-screen="round"]', 'data-mode') === mode) return true;
     else await answerRound(page);
   }
@@ -118,7 +120,7 @@ test('stage 1 screens', async () => {
 });
 
 test('stage 2, readiness and done screens', async () => {
-  const { page, context, errors } = await freshWithRecordings(env, {}, { seed: 9, today: '2026-11-10' }, { progress: { s1: solid(GROUP1), s2: {} } });
+  const { page, context, errors } = await freshWithRecordings(env, {}, { seed: 9, today: '2026-11-10', blockRounds: 10 }, { progress: { s1: solid(GROUP1), s2: {} }, settings: { speakWords: true, lessonMinutes: 5 } });
   await page.tap('[data-testid="play"]');
   assert.ok(await untilMode(page, 'see-letter'));
   await shot(page, '16-see-it-letter-to-picture');
@@ -126,7 +128,7 @@ test('stage 2, readiness and done screens', async () => {
   await shot(page, '17-see-it-pick-the-letter');
   await context.close();
 
-  const r = await freshWithRecordings(env, {}, { seed: 5, today: '2026-11-10' }, { progress: { s1: solid(GROUP1), s2: solid(GROUP1) } });
+  const r = await freshWithRecordings(env, {}, { seed: 5, today: '2026-11-10', blockRounds: 10 }, { progress: { s1: solid(GROUP1), s2: solid(GROUP1) }, settings: { speakWords: true, lessonMinutes: 5 } });
   await r.page.tap('[data-testid="play"]');
   for (let i = 0; i < 5; i++) await answerRound(r.page);
   await r.page.waitForSelector('[data-screen="readiness"]');

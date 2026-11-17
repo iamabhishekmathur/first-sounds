@@ -76,13 +76,13 @@ test('the app loads the real data by default and plays a session', { skip }, asy
   const data = JSON.parse(readFileSync(FILE, 'utf8'));
   const group1 = data.sounds.filter((s) => s.group === 1).map((s) => s.id);
   const { page, errors, context } = await newPage(env);
-  const href = `${env.base}index.html?seed=3&today=2026-11-10`;
+  const href = `${env.base}index.html?seed=3&today=2026-11-10&blockRounds=10`;
   await open(page, href);
   assert.equal(await page.getAttribute('[data-screen]', 'data-screen'), 'welcome');
   await page.tap('[data-testid="start-recording"]');
   assert.equal(await page.locator('.p-tab:not(.p-tab-words)').count(), new Set(data.sounds.map((s) => s.group)).size);
   assert.equal(await page.locator('.st-tile').count(), group1.length);
-  await seed(page, { recordings: group1 });
+  await seed(page, { recordings: group1, settings: { speakWords: true, lessonMinutes: 5 } });
   await open(page, href);
   await page.tap('[data-testid="play"]');
   for (let i = 0; i < 10; i++) {
@@ -117,10 +117,10 @@ test('the app runs a reading round on the real word list', { skip: rskip }, asyn
   const days = ['2026-11-08', '2026-11-08', '2026-11-08', '2026-11-09', '2026-11-09', '2026-11-09'];
   const solid = Object.fromEntries(['m', 'a', 't', ...group1].map((id) => [id, days.map((d) => ({ c: 1, d }))]));
   const { page, errors, context } = await newPage(env);
-  const href = `${env.base}index.html?seed=3&today=2026-11-10`;
+  const href = `${env.base}index.html?seed=3&today=2026-11-10&blockRounds=4`;
   await open(page, href);
   await seed(page, {
-    recordings: [...group1, 't', 'w:mat'], progress: { s1: solid, s2: solid }, blend: { on: true, at: 1 },
+    recordings: [...group1, 't', 'w:mat', 'w:sat'], progress: { s1: solid, s2: solid }, blend: { on: true, at: 1 },
     readiness: [{ id: 'r', d: '2026-11-10', pair: 'x', asked: 'x', chose: 'x', correct: true, at: 1 }], settings: { speakWords: true, roundsPerSession: 4 },
   });
   await open(page, href);
@@ -131,7 +131,7 @@ test('the app runs a reading round on the real word list', { skip: rskip }, asyn
     if (await page.getAttribute('[data-screen="round"]', 'data-stage') === '3') break;
     await answerRound(page);
   }
-  assert.equal(await page.getAttribute('[data-screen="round"]', 'data-word'), 'mat');
+  assert.ok(['mat', 'sat'].includes(await page.getAttribute('[data-screen="round"]', 'data-word')));
   await page.tap('[data-testid="go"]');
   await page.waitForSelector('[data-phase="blended"]', { timeout: 6000 });
   await page.tap('[data-testid="say-fast"]');

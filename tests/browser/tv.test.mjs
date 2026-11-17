@@ -19,7 +19,8 @@ beforeEach(() => {
   env.api.fail = null;
 });
 
-const tvUrl = (params = {}) => url(env, { tv: 1, ...FAST, ...params });
+// A 5-minute lesson is one block, made 4 rounds long here (?blockRounds=4).
+const tvUrl = (params = {}) => url(env, { tv: 1, ...FAST, blockRounds: 4, ...params });
 const tvPage = (viewport, opts = {}) => newPage(env, { viewport, touch: false, ...opts });
 const screen = (page) => page.getAttribute('#app [data-screen]', 'data-screen');
 const back = (page) => page.evaluate(() => window.FirstSoundsTV_onBack());
@@ -193,7 +194,8 @@ for (const vp of VIEWPORTS) {
     await page.keyboard.press('ArrowUp');
     assert.ok(await focusedIs(page, '.choice:first-of-type'));
 
-    const total = await page.locator('.dot').count();
+    const total = 4; // one block of 4 rounds
+    assert.equal(await page.getAttribute('[data-testid="lesson-bar"]', 'data-blocks'), '1');
     const r1 = await answerByKeys(page, { wrongFirst: true });
     assert.equal(r1.mode, 'hear');
     for (let i = 1; i < total; i++) {
@@ -249,7 +251,7 @@ for (const vp of VIEWPORTS) {
     const { page, context, errors } = await tvPage(vp);
     const today = '2026-11-10';
     await open(page, tvUrl({ seed: 5, today }));
-    await seed(page, { recordings: GROUP1, progress: { s1: solidAll(GROUP1), s2: solidAll(GROUP1) } });
+    await seed(page, { recordings: GROUP1, settings: { speakWords: true, lessonMinutes: 5 }, progress: { s1: solidAll(GROUP1), s2: solidAll(GROUP1) } });
     await open(page, tvUrl({ seed: 5, today }));
     assert.equal(await screen(page), 'home');
     await page.keyboard.press('Enter');
@@ -398,7 +400,7 @@ test('TV: the wrapper bridge turns TV mode on, and FirstSoundsTV.speak says the 
   assert.equal(await screen(page), 'tv-setup');
   assert.equal(typeof await back(page), 'boolean');
   await seed(page, { recordings: GROUP1, settings: { speakWords: true, roundsPerSession: 4 } });
-  await open(page, url(env, { seed: 7, today: '2026-11-10' }));
+  await open(page, url(env, { seed: 7, today: '2026-11-10', blockRounds: 4 }));
   await page.keyboard.press('Enter');
   await page.waitForSelector('[data-screen="round"]');
   const word = await page.getAttribute('.choice:first-of-type', 'data-word');

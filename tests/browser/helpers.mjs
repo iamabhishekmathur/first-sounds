@@ -128,3 +128,51 @@ export async function answerRound(page, { wrongFirst = 0 } = {}) {
   await page.waitForFunction(() => !document.querySelector('.round.resolved'), null, { timeout: 5000 });
   return info;
 }
+
+/**
+ * Plays the lesson to its end: answers every round right first time, carries on from every wiggle
+ * break and the readiness check (if it comes). Returns { rounds, breaks }.
+ */
+export async function playLesson(page, { max = 80 } = {}) {
+  let rounds = 0;
+  let breaks = 0;
+  for (let i = 0; i < max; i++) {
+    await page.waitForSelector('[data-screen="round"]:not(.resolved), [data-screen="break"], [data-screen="readiness"], [data-screen="done"], [data-screen="home"]', { timeout: 15000 });
+    const s = await page.getAttribute('#app > section', 'data-screen');
+    if (s === 'done' || s === 'home') return { rounds, breaks, end: s };
+    if (s === 'break') {
+      breaks++;
+      const block = await page.getAttribute('[data-screen="break"]', 'data-block');
+      await page.locator('[data-testid="break-skip"]').click();
+      await page.waitForFunction((b) => document.querySelector('[data-screen="break"]')?.dataset.block !== b, block);
+      continue;
+    }
+    if (s === 'readiness') {
+      if (await page.getAttribute('[data-screen="readiness"]', 'data-phase') === '1') {
+        await page.evaluate(() => document.querySelector('.prompt-link, [data-testid="ready-track"]')?.click());
+        await page.waitForSelector('[data-screen="readiness"][data-phase="2"]');
+      }
+      await page.locator('.ready-row').first().click();
+      await page.waitForSelector('[data-screen="round"], [data-screen="break"], [data-screen="done"]');
+      continue;
+    }
+    if (await page.getAttribute('[data-screen="round"]', 'data-stage') === '3') {
+      await readRound(page);
+      rounds++;
+      continue;
+    }
+    await answerRound(page);
+    rounds++;
+  }
+  throw new Error('the lesson did not end');
+}
+
+/** A reading round, right first time (blend, say it fast, the right picture if there is a check). */
+export async function readRound(page) {
+  await page.locator('[data-testid="road"]').click();
+  await page.waitForSelector('[data-testid="say-fast"]:not([hidden])', { timeout: 6000 });
+  await page.locator('[data-testid="say-fast"]').click();
+  await page.waitForSelector('.read-choices:not([hidden]) .choice, [data-screen="round"][data-phase="done"]', { timeout: 6000 });
+  if (await page.locator('.read-choices:not([hidden]) .choice').count()) await page.locator('.read-choices .choice[data-correct="1"]').click();
+  await page.waitForFunction(() => !document.querySelector('.round.resolved, [data-phase="done"]'), null, { timeout: 8000 });
+}

@@ -22,7 +22,7 @@ const READY = { progress: { s1: solid(SOUNDS), s2: solid(SOUNDS) }, readiness: [
 
 async function device(words, state = READY, { tv = false } = {}) {
   const p = await newPage(env, tv ? { viewport: { width: 1920, height: 1080 }, touch: false, motion: 'no-preference' } : { scale: 2 });
-  const href = url(env, { seed: 3, today: TODAY, ...(tv ? { tv: '1' } : {}) });
+  const href = url(env, { seed: 3, today: TODAY, blockRounds: 4, ...(tv ? { tv: '1' } : {}) });
   await open(p.page, href);
   await seed(p.page, { recordings: [...SOUNDS, ...words.map((w) => `w:${w}`)], ...state, wordMs: 2400 });
   await open(p.page, href);

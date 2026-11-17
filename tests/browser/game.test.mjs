@@ -20,14 +20,18 @@ const spySpeech = () => {
 };
 
 const screen = (page) => page.getAttribute('[data-screen]', 'data-screen');
+// A 5-minute lesson is one block; ?blockRounds=10 makes that block 10 rounds (instead of 5 minutes).
+const LESSON = { blockRounds: 10 };
+const FIVE = { speakWords: true, lessonMinutes: 5 };
+const barPct = (page) => page.getAttribute('[data-testid="lesson-bar"]', 'aria-valuenow').then(Number);
 const solidAll = (ids, days = ['2026-11-08', '2026-11-08', '2026-11-08', '2026-11-09', '2026-11-09', '2026-11-09']) =>
   Object.fromEntries(ids.map((id) => [id, hist(days)]));
 
 test('a full stage 1 session, with a wrong-then-right round, ends calmly', async () => {
   const { page, errors, context } = await newPage(env, { init: spySpeech });
-  await open(page, url(env, { seed: 7, today: '2026-11-10' }));
-  await seed(page, { recordings: GROUP1 });
-  await open(page, url(env, { seed: 7, today: '2026-11-10' }));
+  await open(page, url(env, { seed: 7, today: '2026-11-10', ...LESSON }));
+  await seed(page, { recordings: GROUP1, settings: FIVE });
+  await open(page, url(env, { seed: 7, today: '2026-11-10', ...LESSON }));
   await page.tap('[data-testid="play"]');
   await page.waitForSelector('[data-screen="round"]');
 
@@ -64,12 +68,12 @@ test('a full stage 1 session, with a wrong-then-right round, ends calmly', async
   await page.tap(`.choice[data-sound="${target}"]`);
   await page.waitForSelector('.choice.happy');
   assert.ok((await log(page)).some((e) => e.type === 'tone'), 'soft tone on success');
-  assert.equal(await page.locator('.dot.on').count(), 1);
+  assert.equal(await barPct(page), 10, 'the lesson bar moves on a round (1 of 10)');
   // After the round resolves, tapping a picture says its word.
   await page.locator('.choice:not(.happy)').first().tap();
   await page.waitForFunction(() => !document.querySelector('.round.resolved'));
 
-  // Rounds 2-10 answered first time (10 rounds is the default session length now).
+  // Rounds 2-10 answered first time (the lesson's one block is 10 rounds here).
   for (let i = 2; i <= 10; i++) {
     const info = await answerRound(page);
     assert.ok(info, `round ${i} shown`);
@@ -84,7 +88,12 @@ test('a full stage 1 session, with a wrong-then-right round, ends calmly', async
 
   const st = await storedState(page);
   const all = Object.entries(st.progress.s1).flatMap(([id, h]) => h.map((r) => ({ id, ...r })));
-  assert.equal(all.length, 10, 'ten rounds recorded (the default)');
+  assert.equal(all.length, 10, 'ten rounds recorded');
+  assert.ok(all.every((r) => typeof r.rt === 'number' && r.rt >= 0), 'every round has an answer time');
+  const lesson = (await page.evaluate(() => globalThis.__fsApp.sessions)).at(-1);
+  assert.equal(lesson.ended, 'completed');
+  assert.equal(lesson.frac, 1);
+  assert.equal(lesson.blocks.length, 1);
   assert.equal(st.progress.s1[target][0].c, 0, 'the wrong-then-right round does not count as correct');
   assert.equal(all.filter((r) => r.c === 1).length, 9);
   assert.ok(all.every((r) => r.d === '2026-11-10'), 'injected date used');
@@ -100,14 +109,14 @@ test('a full stage 1 session, with a wrong-then-right round, ends calmly', async
 test('stage 2 stays locked while good rounds are all on one day, and opens once they span two days', async () => {
   const { page, errors, context } = await newPage(env, { init: spySpeech });
   const day1 = '2026-11-09';
-  await open(page, url(env, { seed: 11, today: day1 }));
+  await open(page, url(env, { seed: 11, today: day1, ...LESSON }));
   await seed(page, {
     recordings: GROUP1,
     progress: { s1: solidAll(GROUP1, Array(6).fill(day1)), s2: {} },
-    settings: { speakWords: true, roundsPerSession: 10 },
+    settings: FIVE,
   });
   // Same day: 6 first-tap-correct rounds each, but one calendar day, so nothing is solid.
-  await open(page, url(env, { seed: 11, today: day1 }));
+  await open(page, url(env, { seed: 11, today: day1, ...LESSON }));
   await page.tap('[data-testid="play"]');
   for (let i = 0; i < 10; i++) {
     await page.waitForSelector('[data-screen="round"]');
@@ -122,7 +131,7 @@ test('stage 2 stays locked while good rounds are all on one day, and opens once 
   const okToday = new Set();
   const modes = new Set();
   for (const sd of [12, 13, 14]) {
-    await open(page, url(env, { seed: sd, today: day2 }));
+    await open(page, url(env, { seed: sd, today: day2, ...LESSON }));
     await page.tap('[data-testid="play"]');
     for (let i = 0; i < 10; i++) {
       await page.waitForSelector('[data-screen="round"]');
@@ -172,9 +181,10 @@ async function playUntilReadiness(page) {
 test('readiness check: bonus round once group 1 is solid in stage 2, at most once a day, never a failure', async () => {
   const { page, errors, context } = await newPage(env);
   const today = '2026-11-10';
-  await open(page, url(env, { seed: 5, today }));
+  await open(page, url(env, { seed: 5, today, ...LESSON }));
   await seed(page, {
     recordings: GROUP1,
+    settings: FIVE,
     progress: { s1: solidAll(GROUP1), s2: solidAll(GROUP1) },
     readiness: [
       { d: '2026-11-07', pair: 'dog+fish', asked: 'fishdog', chose: 'fishdog', correct: true },
@@ -182,10 +192,10 @@ test('readiness check: bonus round once group 1 is solid in stage 2, at most onc
       { d: '2026-11-09', pair: 'cup+cake', asked: 'cupcake', chose: 'cupcake', correct: true },
     ],
   });
-  await open(page, url(env, { seed: 5, today }));
+  await open(page, url(env, { seed: 5, today, ...LESSON }));
   await page.tap('[data-testid="play"]');
   assert.ok(await playUntilReadiness(page), 'readiness round appeared');
-  assert.equal(await page.locator('.dot.on').count(), 5, 'it comes half way through the session');
+  assert.equal(await barPct(page), 50, 'it comes half way through the lesson');
 
   // Phase 1: pair side by side, parent prompt.
   const prompt1 = await page.textContent('.prompt');
@@ -213,15 +223,16 @@ test('readiness check: bonus round once group 1 is solid in stage 2, at most onc
   let st = await storedState(page);
   assert.equal(st.readiness.length, 4);
   assert.deepEqual([st.readiness[3].d, st.readiness[3].correct, st.readiness[3].asked], [today, false, askedWord]);
-  assert.equal(await page.locator('.dot.on').count(), 5, 'bonus round does not use up a session round');
+  assert.equal(await barPct(page), 50, 'the bonus round does not use up a round of the block');
+  assert.equal(typeof st.readiness[3].rt, 'number', 'the readiness answer time is recorded');
 
   // Same day again: no second readiness round.
-  await open(page, url(env, { seed: 5, today }));
+  await open(page, url(env, { seed: 5, today, ...LESSON }));
   await page.tap('[data-testid="play"]');
   assert.equal(await playUntilReadiness(page), false, 'at most once per day');
 
   // Next day: pass it. That makes 3 separate passing days, so the parent sees the blending note.
-  await open(page, url(env, { seed: 5, today: '2026-11-11' }));
+  await open(page, url(env, { seed: 5, today: '2026-11-11', ...LESSON }));
   await page.tap('[data-testid="play"]');
   assert.ok(await playUntilReadiness(page));
   await page.tap('.prompt-link'); // the parent's small "next" link also advances
@@ -244,9 +255,9 @@ test('readiness check: bonus round once group 1 is solid in stage 2, at most onc
 
 test('readiness is not offered before group 1 is solid in stage 2', async () => {
   const { page, context } = await newPage(env);
-  await open(page, url(env, { seed: 5, today: '2026-11-10' }));
-  await seed(page, { recordings: GROUP1, progress: { s1: solidAll(GROUP1), s2: solidAll(['m', 's', 'a']) } });
-  await open(page, url(env, { seed: 5, today: '2026-11-10' }));
+  await open(page, url(env, { seed: 5, today: '2026-11-10', ...LESSON }));
+  await seed(page, { recordings: GROUP1, settings: FIVE, progress: { s1: solidAll(GROUP1), s2: solidAll(['m', 's', 'a']) } });
+  await open(page, url(env, { seed: 5, today: '2026-11-10', ...LESSON }));
   await page.tap('[data-testid="play"]');
   assert.equal(await playUntilReadiness(page), false);
   await context.close();

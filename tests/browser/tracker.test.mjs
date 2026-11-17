@@ -26,15 +26,20 @@ const WORDS = {
 
 test('"ends with" and "has this sound" rounds, each with the right parent prompt; the session and wrong taps are recorded and shown in the Tracker', async () => {
   const { page, errors, context } = await newPage(env);
-  const params = { data: MODES_FIXTURE, seed: 3, today: '2026-11-10', syncDebounce: 100 };
+  // A 10-minute lesson (2 new sounds a lesson), as 2 blocks of 3 rounds with a short break.
+  const params = { data: MODES_FIXTURE, seed: 3, today: '2026-11-10', syncDebounce: 100, blockRounds: 3, breakMs: 300 };
   await open(page, url(env, params));
-  await seed(page, { recordings: MODES_G1, progress: { s1: { m: learning('2026-11-09'), s: learning('2026-11-09') }, s2: {} }, settings: { speakWords: true, roundsPerSession: 6 } });
+  await seed(page, { recordings: MODES_G1, progress: { s1: { m: learning('2026-11-09'), s: learning('2026-11-09') }, s2: {} }, settings: { speakWords: true, lessonMinutes: 10 } });
   await open(page, url(env, params));
   await page.tap('[data-testid="play"]');
   const seen = {};
   let wrongs = 0;
   for (let i = 0; i < 6; i++) {
-    await page.waitForSelector('[data-screen="round"]:not(.resolved)');
+    await page.waitForSelector('[data-screen="round"]:not(.resolved), [data-screen="break"]');
+    if (await page.getAttribute('#app > section', 'data-screen') === 'break') {
+      await page.tap('[data-testid="break-skip"]');
+      await page.waitForSelector('[data-screen="round"]:not(.resolved)');
+    }
     const info = await roundInfo(page);
     assert.equal(info.mode, 'hear');
     assert.equal(info.prompt, PROMPT[info.position], `${info.target}: prompt for ${info.position}`);
@@ -62,6 +67,8 @@ test('"ends with" and "has this sound" rounds, each with the right parent prompt
   assert.equal(st.sessions.length, 1);
   const ses = st.sessions[0];
   assert.deepEqual([ses.d, ses.rounds, ses.correct, ses.stages], ['2026-11-10', 6, 4, [1]]);
+  assert.deepEqual(ses.blocks.map((b) => [b.i, b.stage, b.rounds]), [[0, 1, 3], [1, 1, 3]], 'one lesson with its two blocks');
+  assert.deepEqual([ses.minutes, ses.ended, ses.frac], [10, 'completed', 1]);
   assert.ok(ses.end >= ses.start);
   const played = Object.values(st.progress.s1).flat().filter((r) => r.d === '2026-11-10');
   assert.equal(played.length, 6);
@@ -78,7 +85,7 @@ test('"ends with" and "has this sound" rounds, each with the right parent prompt
   assert.match(await page.textContent('[data-testid="stat-sessions"]'), /1 session/);
   const rows = page.locator('[data-testid="tracker-sessions"] tbody tr');
   assert.equal(await rows.count(), 1);
-  assert.match(await rows.first().textContent(), /today.*Hear it.*6.*4 of 6/);
+  assert.match(await rows.first().textContent(), /today.*100%.*completed.*Hear it, Hear it.*6.*4 of 6/);
   assert.equal(await page.locator('[data-testid="mixup"]').count(), 2);
   assert.equal(await page.textContent('[data-testid="tk-mode-ng"]'), 'ends with');
   assert.equal(await page.textContent('[data-testid="tk-mode-ue"]'), 'anywhere');
@@ -97,15 +104,19 @@ test('"ends with" and "has this sound" rounds, each with the right parent prompt
 test('See it letter-to-picture rounds use the same position wording', async () => {
   const { page, errors, context } = await newPage(env);
   const solid = ['2026-11-08', '2026-11-08', '2026-11-08', '2026-11-09', '2026-11-09', '2026-11-09'].map((d) => ({ c: 1, d }));
-  const params = (sd) => ({ data: MODES_FIXTURE, seed: sd, today: '2026-11-10' });
+  // A 20-minute lesson brings in up to 4 new sounds (4 blocks of 3 rounds here, short breaks).
+  const params = (sd) => ({ data: MODES_FIXTURE, seed: sd, today: '2026-11-10', blockRounds: 3, breakMs: 200 });
   await open(page, url(env, params(1)));
-  await seed(page, { recordings: MODES_G1, progress: { s1: { m: solid, s: solid, ng: solid, ue: solid }, s2: {} }, settings: { speakWords: true, roundsPerSession: 10 } });
+  await seed(page, { recordings: MODES_G1, progress: { s1: { m: solid, s: solid, ng: solid, ue: solid }, s2: {} }, settings: { speakWords: true, lessonMinutes: 20 } });
   const got = {};
   for (let sd = 1; sd <= 6 && !(got.end && got.anywhere); sd++) {
     await open(page, url(env, params(sd)));
     await page.tap('[data-testid="play"]');
-    for (let i = 0; i < 10; i++) {
-      await page.waitForSelector('[data-screen="round"]:not(.resolved), [data-screen="readiness"]');
+    for (let i = 0; i < 12; i++) {
+      await page.waitForSelector('[data-screen="round"]:not(.resolved), [data-screen="readiness"], [data-screen="break"], [data-screen="done"]');
+      const sc = await page.getAttribute('#app > section', 'data-screen');
+      if (sc === 'done') break;
+      if (sc === 'break') { await page.tap('[data-testid="break-skip"]'); i--; continue; }
       const info = await roundInfo(page);
       if (!info) break;
       if (info.mode === 'see-letter') {
@@ -157,7 +168,7 @@ const OLD_READINESS = [{ d: '2026-11-07', pair: 'dog+fish', asked: 'fishdog', ch
 
 test('migration: an old-format local store loads unchanged, shows in the Tracker, and keeps every round after new play', async () => {
   const { page, errors, context } = await newPage(env);
-  const href = url(env, { seed: 4, today: '2026-11-10' });
+  const href = url(env, { seed: 4, today: '2026-11-10', blockRounds: 4 });
   await open(page, href);
   await seed(page, { recordings: GROUP1, progress: OLD_PROGRESS, readiness: OLD_READINESS, settings: { speakWords: false, roundsPerSession: 4 } });
   await page.evaluate(() => globalThis.__fsApp.store.setKV('meta', { settingsAt: 5 }));
@@ -165,7 +176,7 @@ test('migration: an old-format local store loads unchanged, shows in the Tracker
   assert.equal(await page.getAttribute('[data-screen]', 'data-screen'), 'home');
   const app = await page.evaluate(() => ({ p: globalThis.__fsApp.progress, s: globalThis.__fsApp.sessions, r: globalThis.__fsApp.readiness, set: globalThis.__fsApp.settings }));
   assert.deepEqual(app.s, []);
-  assert.deepEqual(app.set, { speakWords: false, roundsPerSession: 4 });
+  assert.deepEqual(app.set, { speakWords: false, lessonMinutes: 5, quickSounds: 'auto', quickReading: 'auto' }, '4 rounds, chosen by the parent: a 5-minute lesson');
   assert.deepEqual(app.p.s1.m.map((r) => [r.c, r.d]), OLD_PROGRESS.s1.m.map((r) => [r.c, r.d]), 'rounds read exactly');
   assert.deepEqual(app.p.s1.m.slice(3).map((r) => r.id), ['k1', 'k2', 'k3'], 'existing ids kept');
   assert.equal(app.r.length, 1);
@@ -212,7 +223,7 @@ test('migration: an old-format server doc syncs to a new device, and the first n
   };
   await env.api.backend.put('state/push/0000000000001-old.json', Buffer.from(JSON.stringify(oldDoc)), 'application/json');
   const { page, errors, context } = await newPage(env);
-  const href = url(env, { seed: 2, today: '2026-11-10', syncRetry: 300, syncDebounce: 150 });
+  const href = url(env, { seed: 2, today: '2026-11-10', syncRetry: 300, syncDebounce: 150, blockRounds: 4 });
   await open(page, href);
   await seed(page, { recordings: GROUP1 });
   await open(page, href);

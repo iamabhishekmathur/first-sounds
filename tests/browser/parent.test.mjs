@@ -182,23 +182,28 @@ test('broken data file shows a parent-readable error', async () => {
   await context.close();
 });
 
-test('settings: word speech toggle and rounds per session persist', async () => {
+test('settings: word speech, lesson length and quick-answer thresholds persist', async () => {
   const { page, context } = await newPage(env);
   await open(page, url(env));
   await seed(page, { recordings: GROUP1 });
   await open(page, url(env));
   await holdGate(page);
   await page.tap('[data-testid="open-settings"]');
+  assert.equal(await page.inputValue('[data-testid="lesson-length"]'), '15', 'the default lesson is 15 minutes');
+  assert.match(await page.textContent('[data-testid="help-note"]'), /hold/);
   await page.uncheck('[data-testid="speak-words"]');
-  await page.fill('[data-testid="rounds"]', '4');
+  await page.selectOption('[data-testid="lesson-length"]', '30');
+  await page.selectOption('[data-testid="quick-sounds"]', '3');
+  await page.selectOption('[data-testid="quick-reading"]', '12');
   await page.waitForTimeout(200);
   const st = await storedState(page);
-  assert.deepEqual(st.settings, { speakWords: false, roundsPerSession: 4 });
+  assert.deepEqual(st.settings, { speakWords: false, lessonMinutes: 30, quickSounds: 3, quickReading: 12 });
   await page.reload();
   await page.waitForFunction(() => document.body.dataset.ready);
   await page.tap('[data-testid="play"]');
   await page.waitForSelector('[data-screen="round"]');
-  assert.equal(await page.locator('.dot').count(), 4);
+  assert.equal(await page.getAttribute('[data-testid="lesson-bar"]', 'data-blocks'), '6', 'a 30-minute lesson has 6 blocks');
+  assert.equal(await page.locator('.lesson-mark').count(), 5);
   assert.equal(await page.locator('[data-testid="say-word"]').count(), 0, 'no word speakers when speech is off');
   await context.close();
 });

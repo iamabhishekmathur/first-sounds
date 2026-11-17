@@ -18,7 +18,7 @@ const shot = async (page, name) => { await page.waitForTimeout(350); await page.
 const screen = (page) => page.getAttribute('#app [data-screen]', 'data-screen');
 const days = ['2026-11-08', '2026-11-08', '2026-11-08', '2026-11-09', '2026-11-09', '2026-11-09'];
 const solidAll = (ids) => Object.fromEntries(ids.map((id) => [id, hist(days)]));
-const tv = (params) => url(env, { tv: 1, today: '2026-11-10', ...params });
+const tv = (params) => url(env, { tv: 1, today: '2026-11-10', blockRounds: 4, ...params });
 
 async function tvWith(state, params, viewport = FULL_HD) {
   const p = await newPage(env, { viewport, touch: false, motion: 'no-preference' });
@@ -91,7 +91,7 @@ test('TV screenshots (1920x1080, keyboard only)', async () => {
   await p.context.close();
 
   // See it
-  const s = await tvWith({ progress: { s1: solidAll(GROUP1), s2: {} } }, { seed: 4 });
+  const s = await tvWith({ progress: { s1: solidAll(GROUP1), s2: {} }, settings: { speakWords: true, lessonMinutes: 5 } }, { seed: 4 });
   let found = false;
   for (const sd of [4, 5, 6, 7]) {
     await open(s.page, tv({ seed: sd }));
@@ -109,7 +109,7 @@ test('TV screenshots (1920x1080, keyboard only)', async () => {
   await s.context.close();
 
   // Readiness
-  const r = await tvWith({ progress: { s1: solidAll(GROUP1), s2: solidAll(GROUP1) } }, { seed: 5 });
+  const r = await tvWith({ progress: { s1: solidAll(GROUP1), s2: solidAll(GROUP1) }, settings: { speakWords: true, lessonMinutes: 5 } }, { seed: 5 });
   await r.page.keyboard.press('Enter');
   for (let i = 0; i < 6 && await screen(r.page) !== 'readiness'; i++) {
     await r.page.waitForSelector('[data-screen="round"], [data-screen="readiness"]');

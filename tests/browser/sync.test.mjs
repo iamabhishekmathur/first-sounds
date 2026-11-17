@@ -18,6 +18,7 @@ const syncUrl = (params = {}) => url(env, { ...FAST, ...params });
 const server = () => env.api.readDoc();
 const status = (page) => page.getAttribute('[data-testid="sync-status"]', 'data-status');
 const waitStatus = (page, s, timeout = 8000) => page.waitForSelector(`[data-testid="sync-status"][data-status="${s}"]`, { timeout });
+const SET7 = { speakWords: false, lessonMinutes: 10, quickSounds: 'auto', quickReading: 'auto' }; // an old 7-round setting
 const roundsOf = (progress) => Object.entries(progress[`s1`] || {}).flatMap(([sid, list]) => list.map((r) => `${sid}:${r.id}`)).sort();
 
 async function enterCode(page, code = FAMILY_CODE) {
@@ -63,7 +64,7 @@ test('entering the code uploads everything; a fresh device then pulls the same r
   const s = await waitFor(async () => { const x = await server(); return x && Object.keys(x.recordings).length === 4 && x; }, 'upload');
   assert.deepEqual(Object.keys(s.recordings).sort(), [...GROUP1].sort());
   assert.equal(s.progress.s1.m.length, 2);
-  assert.deepEqual(s.settings, { speakWords: false, roundsPerSession: 7 });
+  assert.deepEqual(s.settings, SET7);
   assert.match(await a.page.textContent('[data-testid="sync-status"]'), /Synced at \d\d:\d\d/);
   const aState = await storedState(a.page);
   const aBytes = await a.page.evaluate(() => [...new Uint8Array(globalThis.__fsApp.recordings.get('s').data)]);
@@ -79,7 +80,7 @@ test('entering the code uploads everything; a fresh device then pulls the same r
   assert.deepEqual(bState.recordings, aState.recordings);
   assert.deepEqual(roundsOf(bState.progress), roundsOf(await a.page.evaluate(() => globalThis.__fsApp.progress)));
   assert.deepEqual(roundsOf(bState.progress), roundsOf(s.progress));
-  assert.deepEqual(bState.settings, { speakWords: false, roundsPerSession: 7 });
+  assert.deepEqual(bState.settings, SET7);
   assert.deepEqual(await b.page.evaluate(() => [...new Uint8Array(globalThis.__fsApp.recordings.get('s').data)]), aBytes, 'same audio bytes');
 
   // It survives a reload (cached locally) and the child can play straight away.
@@ -140,8 +141,7 @@ test('a wrong code is refused and nothing is saved or sent', async () => {
   await page.tap('[data-testid="back-to-child"]');
   assert.equal(await page.locator('[data-testid="sync-status"], .notice').count(), 0, 'child screen shows nothing');
   env.api.familyCode = FAMILY_CODE;
-  await holdGate(page);
-  await enterCode(page);
+  await holdGate(page); // opening the parent area syncs: the saved code works again
   await waitStatus(page, 'synced');
   // Expected 401 responses show up as console errors in Chromium ("Failed to load resource").
   assert.deepEqual(errors.filter((e) => !/401/.test(e)), []);
@@ -157,13 +157,12 @@ test('offline: the child keeps playing, the parent sees "offline", and it syncs 
   await playRounds(a.page, 3);
   // The child screens never show sync state, and nothing blocks.
   assert.equal(await a.page.locator('[data-testid="sync-status"], [data-testid="sync-card"]').count(), 0);
-  await waitFor(() => a.page.evaluate(() => globalThis.__fsApp.sync.status === 'offline'), 'offline status');
   assert.deepEqual(roundsOf((await server()).progress), before, 'nothing reached the server');
   const local = roundsOf((await storedState(a.page)).progress);
   assert.equal(local.length, before.length + 3, 'rounds kept locally');
-  // Parent area: small status.
+  // Parent area: opening it tries to push, and shows a small status.
   await a.page.evaluate(() => globalThis.__fsApp.go('parentMenu'));
-  assert.equal(await status(a.page), 'offline');
+  await waitStatus(a.page, 'offline');
   assert.match(await a.page.textContent('[data-testid="sync-status"]'), /Offline/);
   // Reconnect: retried, and the rounds arrive.
   await a.context.setOffline(false);
@@ -223,12 +222,18 @@ test('recordings whose upload failed stay queued and go up by themselves once th
   await d.context.close();
 });
 
-test('progress pushes reuse a recently fetched server doc (fewer store operations)', async () => {
+test('a lesson pushes its progress at the end of a block, without fetching first (fewer store operations)', async () => {
   const a = await syncedDevice();
-  await open(a.page, syncUrl());
+  await open(a.page, syncUrl({ blockRounds: 2, breakMs: 60000 }));
   await waitFor(() => a.page.evaluate(() => globalThis.__fsApp.sync.status === 'synced'), 'start sync');
   const from = env.api.requests.length;
-  await playRounds(a.page, 2);
+  await a.page.tap('[data-testid="play"]');
+  await a.page.waitForSelector('[data-screen="round"]:not(.resolved)');
+  await answerRound(a.page);
+  await a.page.waitForTimeout(500);
+  assert.ok(!env.api.requests.slice(from).includes('PUT /api/state'), 'no push after a round');
+  await answerRound(a.page);
+  await a.page.waitForSelector('[data-screen="break"]'); // the end of the first block
   await waitFor(async () => roundsOf((await server()).progress).length >= 4, 'rounds pushed');
   const reqs = env.api.requests.slice(from);
   assert.ok(reqs.includes('PUT /api/state'), reqs.join(', '));
@@ -252,7 +257,7 @@ test('two devices play offline at the same time: both keep every round after syn
   await playRounds(a.page, 3);
   await playRounds(b.page, 2);
   // b also changes a setting later than a did (settings: last writer wins).
-  await b.page.evaluate(async () => { const app = globalThis.__fsApp; app.settings.roundsPerSession = 9; await app.save('settings'); });
+  await b.page.evaluate(async () => { const app = globalThis.__fsApp; app.settings.lessonMinutes = 20; await app.save('settings'); });
   const ra = roundsOf((await storedState(a.page)).progress);
   const rb = roundsOf((await storedState(b.page)).progress);
   const union = [...new Set([...ra, ...rb])].sort();
@@ -267,8 +272,8 @@ test('two devices play offline at the same time: both keep every round after syn
   // a pulls b's rounds on its next sync (start, foreground, or after a change).
   await a.page.evaluate(() => globalThis.__fsApp.sync.now());
   assert.deepEqual(roundsOf((await storedState(a.page)).progress), union, 'a has every round');
-  assert.equal((await storedState(a.page)).settings.roundsPerSession, 9);
-  assert.equal((await server()).settings.roundsPerSession, 9);
+  assert.equal((await storedState(a.page)).settings.lessonMinutes, 20);
+  assert.equal((await server()).settings.lessonMinutes, 20);
   await a.context.close();
   await b.context.close();
 });
