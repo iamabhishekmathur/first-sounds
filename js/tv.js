@@ -155,6 +155,13 @@ export function move(dir) {
 
 /* ---------- keys ---------- */
 
+/** Called after an arrow key moved focus on a child screen (a round counts these as "moves"). */
+export const navListeners = new Set();
+function moved(ok) {
+  if (ok && document.body.dataset.mode === 'child') for (const fn of navListeners) { try { fn(); } catch { /* ignore */ } }
+  return ok;
+}
+
 const KEYCODE = { 37: 'ArrowLeft', 38: 'ArrowUp', 39: 'ArrowRight', 40: 'ArrowDown', 13: 'Enter', 23: 'Enter', 66: 'Enter', 27: 'Escape', 8: 'Backspace', 4: 'GoBack', 166: 'BrowserBack' };
 const DIR = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' };
 const BACK = new Set(['Escape', 'Backspace', 'GoBack', 'BrowserBack']);
@@ -183,7 +190,7 @@ function activate(el) {
 export function back(app) {
   if (!app || !document.body.dataset.ready || document.body.dataset.ready === 'error') return false;
   if (app.session) {
-    // A toddler cannot leave a game by accident. "All done" goes back home (never out of the app).
+    // A toddler cannot leave a game (or a break) by accident. "All done" goes back home (never out of the app).
     if (document.querySelector('#app [data-screen="done"]')) app.go('home');
     return true;
   }
@@ -221,7 +228,7 @@ export function install(app) {
       // Outside TV mode: only the arrow keys on the child screens.
       if (!dir || !child) return;
       e.preventDefault();
-      move(dir);
+      moved(move(dir));
       return;
     }
     if (BACK.has(key)) {
@@ -246,7 +253,7 @@ export function install(app) {
         return;
       }
       e.preventDefault();
-      move(dir);
+      moved(move(dir));
       return;
     }
     if (key === 'Enter' || key === ' ') {

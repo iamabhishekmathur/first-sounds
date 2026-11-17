@@ -4,9 +4,27 @@
 // (js/syncdoc.js rules), downloads newer recordings, uploads newer local ones and pushes the merged
 // state back. Failures are retried with a backoff; the status is shown in the parent area only.
 //
-// Test hooks: ?syncRetry=<ms> (first retry delay), ?syncDebounce=<ms> (progress push delay).
+// Write budget. The Blob store allows 2,000 puts and lists a month, so progress, sessions and
+// settings are not pushed per round. They are pushed (one PUT /api/state each, with only what the
+// server has not seen: see deltaDoc in js/syncdoc.js):
+//   - at the end of each lesson block and at the end of the lesson (js/game.js calls flush());
+//   - when the page is hidden or unloaded (a keepalive request);
+//   - when the parent area opens, and when the parent leaves it (settings changed there);
+//   - otherwise at most once every 5 minutes, as a safety net (not while a lesson is being played:
+//     its blocks push at least every 5 minutes or so).
+// Recordings, resets and imports still sync at once. The state is fetched (a GET lists) on start,
+// on return to the foreground, when the browser comes back online and when the parent area opens
+// (at most once a minute); pushes reuse the last fetched doc, so a lesson lists nothing.
+//
+// On top of that, a hard daily cap per device (js/budget.js): 12 state pushes, 10 state fetches and
+// 60 recording uploads a day; over a cap, changes wait on the device for the next day. The parent's
+// "Sync now" may go past the caps 3 times a day.
+//
+// Test hooks: ?syncRetry=<ms> (first retry delay), ?syncEvery=<ms> (safety-net interval; the old
+// ?syncDebounce is read the same way).
 
-import { mergeDocs, coreOf, canon, normaliseCode, cleanSettings } from './syncdoc.js';
+import { mergeDocs, coreOf, canon, normaliseCode, cleanSettings, deltaDoc, emptyDoc, cleanAdapt } from './syncdoc.js';
+import { createBudget, CAPS } from './budget.js';
 
 export const SYNC_KEY = 'sync'; // IndexedDB kv key for { code }; never included in backups
 
@@ -17,6 +35,7 @@ export const STATUS_TEXT = {
   offline: 'Offline: changes are kept on this device and will sync later',
   'wrong-code': 'The family code was not accepted',
   error: 'The server could not be reached: will try again',
+  capped: 'Daily server limit reached: changes are kept on this device and sync tomorrow',
 };
 
 class ApiError extends Error {
@@ -30,22 +49,40 @@ export function docFromApp(app) {
     recordings[id] = { updatedAt: r.updatedAt || 0, mime: r.mime, durationMs: r.durationMs, trimmed: !!r.trimmed };
   }
   return {
-    settings: { speakWords: app.settings.speakWords, roundsPerSession: app.settings.roundsPerSession },
+    settings: {
+      speakWords: app.settings.speakWords, lessonMinutes: app.settings.lessonMinutes,
+      quickSounds: app.settings.quickSounds, quickReading: app.settings.quickReading,
+    },
     settingsAt: app.meta.settingsAt || 0,
     progress: { s1: app.progress.s1 || {}, s2: app.progress.s2 || {}, s3: app.progress.s3 || {} },
     resetAt: app.meta.resetAt || 0,
     readiness: app.readiness,
     sessions: app.sessions || [],
     blendOverride: app.blendOverride || null,
+    lessonAdapt: app.lessonAdapt || null,
+    ...rollupOf(app),
     recordings,
   };
 }
 
-// A progress or settings push reuses the server doc fetched this recently instead of fetching it
-// again: the Blob store's monthly operation allowance counts every listing (see api/_lib/core.js).
-const FRESH_MS = 60 * 1000;
+/** The app's daily aggregates (js/rollup.js), as doc fields. */
+export function rollupOf(app) {
+  const r = app.rollup || {};
+  return {
+    agg: r.agg || {}, rolledTo: r.rolledTo || { s1: {}, s2: {}, s3: {} }, lessonDays: r.lessonDays || {}, sessionsTo: Number(r.sessionsTo) || 0,
+    months: r.months || {}, days: r.days || {}, foldedTo: typeof r.foldedTo === 'string' ? r.foldedTo : '',
+  };
+}
 
-export function createSync(app, { base = 'api/', retryMs = 5000, debounceMs = 2500, freshMs = FRESH_MS } = {}) {
+// Opening the parent area fetches the server doc only if the last one is older than this: the Blob
+// store's monthly operation allowance counts every listing (see api/_lib/core.js).
+const FRESH_MS = 60 * 1000;
+/** The safety net: anything not yet pushed is pushed at most this long after it changed. */
+export const EVERY_MS = 5 * 60 * 1000;
+/** A keepalive request body must stay under 64 KB; a bigger push uses a normal request. */
+const KEEPALIVE_MAX = 60 * 1024;
+
+export function createSync(app, { base = 'api/', retryMs = 5000, everyMs = EVERY_MS, freshMs = FRESH_MS, budget = createBudget() } = {}) {
   let code = null;
   let known = null; // the last server doc and when it was fetched: { doc, at }
   let full = true; // the next cycle fetches the server doc whatever its age
@@ -56,7 +93,17 @@ export function createSync(app, { base = 'api/', retryMs = 5000, debounceMs = 25
   let timer = null;
   let retryTimer = null;
   let retryDelay = retryMs;
+  let changes = 0; // local changes so far (progress, sessions, settings...); pushed once `pushed` catches up
+  let pushed = 0;
+  let lessonOn = false;
+  let safety = null;
   const listeners = new Set();
+  const stats = { puts: 0, gets: 0, keepalive: 0 };
+  const dirty = () => changes > pushed;
+  const queued = new Set(); // recordings waiting for tomorrow (over the daily upload cap)
+  let capped = false; // something waits for tomorrow's allowance
+  let tomorrow = null;
+  let manualNext = false; // the parent pressed "Sync now": this cycle may go past the caps
   const log = (type, extra = {}) => { (globalThis.__fsLog || []).push({ type, ...extra }); };
 
   function setStatus(s) {
@@ -68,13 +115,13 @@ export function createSync(app, { base = 'api/', retryMs = 5000, debounceMs = 25
 
   // A request that hangs (a stalled mobile connection) is abandoned, so the cycle ends, a retry is
   // scheduled and later triggers (foreground, online) are not stuck behind it.
-  async function api(method, path, { body, headers = {}, raw = false, withCode = code, timeoutMs = 30000 } = {}) {
-    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  async function api(method, path, { body, headers = {}, raw = false, withCode = code, timeoutMs = 30000, keepalive = false } = {}) {
+    const ctl = typeof AbortController !== 'undefined' && !keepalive ? new AbortController() : null;
     const timer = ctl && setTimeout(() => ctl.abort(), timeoutMs);
     try {
       let res;
       try {
-        res = await fetch(`${base}${path}`, { method, body, headers: { 'x-family-code': withCode, ...headers }, cache: 'no-store', signal: ctl?.signal });
+        res = await fetch(`${base}${path}`, { method, body, headers: { 'x-family-code': withCode, ...headers }, cache: 'no-store', signal: ctl?.signal, keepalive });
       } catch {
         throw new ApiError(0, true);
       }
@@ -107,6 +154,18 @@ export function createSync(app, { base = 'api/', retryMs = 5000, debounceMs = 25
     if (canon(merged.blendOverride) !== canon(local.blendOverride)) {
       app.blendOverride = merged.blendOverride;
       writes.push(app.store.setKV('blend', app.blendOverride));
+    }
+    if (canon(cleanAdapt(merged.lessonAdapt)) !== canon(cleanAdapt(local.lessonAdapt))) {
+      app.lessonAdapt = merged.lessonAdapt;
+      writes.push(app.store.setKV('adapt', app.lessonAdapt));
+    }
+    const roll = {
+      agg: merged.agg, rolledTo: merged.rolledTo, lessonDays: merged.lessonDays, sessionsTo: merged.sessionsTo,
+      months: merged.months, days: merged.days, foldedTo: merged.foldedTo,
+    };
+    if (canon(roll) !== canon(rollupOf(app))) {
+      app.rollup = roll;
+      writes.push(app.store.setKV('rollup', app.rollup));
     }
     if (merged.settings && (canon(merged.settings) !== canon(local.settings) || merged.settingsAt !== local.settingsAt)) {
       app.settings = { ...app.settings, ...cleanSettings(merged.settings, merged.settingsAt) };
@@ -151,16 +210,28 @@ export function createSync(app, { base = 'api/', retryMs = 5000, debounceMs = 25
     return out.recording;
   }
 
-  async function cycle() {
+  async function cycle(manual = false) {
     setStatus('syncing');
-    const fetchNow = full || !known || Date.now() - known.at > freshMs;
+    const allowed = (kind) => manual || budget.allows(kind);
+    let held = false; // something had to wait for tomorrow's allowance
+    // A push reuses the last fetched doc (of any age: the server merges every push into the rest).
+    let fetchNow = full || !known;
     full = false;
+    if (fetchNow && !allowed('gets')) {
+      // Over today's fetches: the last fetched doc until tomorrow (or nothing to compare against).
+      if (!known) { capped = true; return false; }
+      fetchNow = false;
+    }
     let server;
     let changed = false;
     if (fetchNow) {
+      stats.gets += 1;
+      budget.spend('gets');
       server = await api('GET', 'state');
       known = { doc: server, at: Date.now() };
       changed = await applyDoc(server);
+      // Fold old detail into the daily aggregates, from what the server already has.
+      if (app.rollUp?.(server)) changed = true;
     } else {
       server = known.doc;
     }
@@ -176,26 +247,46 @@ export function createSync(app, { base = 'api/', retryMs = 5000, debounceMs = 25
         if (s && (!l || s.updatedAt > (l.updatedAt || 0))) {
           if (await download(id, s)) changed = true;
         } else if (l && l.data && (!s || (l.updatedAt || 0) > s.updatedAt)) {
+          if (!allowed('recs')) { queued.add(id); held = true; continue; }
+          budget.spend('recs');
           const meta = await upload(l);
+          queued.delete(id);
           if (meta) remote[id] = meta;
-        }
+        } else queued.delete(id);
       } catch (e) {
         if (e.status === 401) throw e;
         failed = failed || e;
         log('sync-item-error', { id, status: e.status || 0 });
       }
     }
-    const want = coreOf(docFromApp(app));
-    if (canon(want) !== canon(coreOf(server))) {
+    const seq = changes;
+    const want = deltaDoc(coreOf(docFromApp(app)), coreOf(server));
+    if (want && !allowed('puts')) {
+      held = true;
+      log('sync-capped', { kind: 'puts' });
+    } else if (want) {
+      stats.puts += 1;
+      budget.spend('puts');
       const stored = await api('PUT', 'state', { body: JSON.stringify(want), headers: { 'content-type': 'application/json' } });
       if (await applyDoc(stored)) changed = true;
       // The server now has at least what was sent, merged with what it had.
       known = { doc: { ...mergeDocs(server, stored), recordings: remote }, at: known ? known.at : Date.now() };
-    } else if (known) {
-      known = { ...known, doc: { ...known.doc, recordings: remote } };
+      log('sync-push', { size: JSON.stringify(want).length });
+      pushed = Math.max(pushed, seq);
+    } else {
+      if (known) known = { ...known, doc: { ...known.doc, recordings: remote } };
+      pushed = Math.max(pushed, seq);
     }
+    capped = held;
+    if (!dirty()) { clearTimeout(safety); safety = null; }
     if (failed) throw failed;
     return changed;
+  }
+
+  /** Over a cap: try again just after midnight, when the day's allowance starts again. */
+  function waitForTomorrow() {
+    if (tomorrow) return;
+    tomorrow = setTimeout(() => { tomorrow = null; run(); }, budget.msToTomorrow() + 60 * 1000);
   }
 
   function scheduleRetry() {
@@ -218,11 +309,14 @@ export function createSync(app, { base = 'api/', retryMs = 5000, debounceMs = 25
       try {
         do {
           again = false;
-          const changed = await cycle();
+          const manual = manualNext;
+          manualNext = false;
+          const changed = await cycle(manual);
           lastSynced = Date.now();
           retryDelay = retryMs;
           clearTimeout(retryTimer);
-          setStatus('synced');
+          setStatus(capped ? 'capped' : 'synced');
+          if (capped) waitForTomorrow();
           if (changed) app.onSynced?.();
         } while (again && code);
       } catch (e) {
@@ -241,8 +335,46 @@ export function createSync(app, { base = 'api/', retryMs = 5000, debounceMs = 25
     return running;
   }
 
+  /** The safety net: a push at most everyMs after an unpushed change (never during a lesson). */
+  function armSafety() {
+    if (safety || lessonOn || !dirty() || !code) return;
+    safety = setTimeout(() => { safety = null; if (dirty() && !lessonOn) run(false); }, everyMs);
+  }
+
+  /**
+   * The page is going away (hidden, or unloading): push what is new with a keepalive request, which
+   * the browser finishes even after the page is gone. No GET: only what the last known server doc
+   * lacks is sent, so the body stays small.
+   */
+  function pushAway() {
+    if (!code || !dirty() || !budget.allows('puts')) return;
+    const want = deltaDoc(coreOf(docFromApp(app)), known ? coreOf(known.doc) : null);
+    const seq = changes;
+    if (!want) { pushed = Math.max(pushed, seq); return; }
+    const body = JSON.stringify(want);
+    stats.puts += 1;
+    stats.keepalive += 1;
+    budget.spend('puts');
+    log('sync-keepalive', { size: body.length });
+    api('PUT', 'state', { body, headers: { 'content-type': 'application/json' }, keepalive: body.length < KEEPALIVE_MAX })
+      .then((stored) => {
+        const doc = mergeDocs(known ? known.doc : emptyDoc(), stored);
+        known = { doc: { ...doc, recordings: known ? known.doc.recordings : {} }, at: known ? known.at : 0 };
+        pushed = Math.max(pushed, seq);
+      })
+      .catch(() => { /* still unpushed: the next sync sends it */ });
+  }
+
   const sync = {
     get status() { return status; },
+    /** Requests this device has made: { puts, gets, keepalive } (for tests and debugging). */
+    get stats() { return { ...stats }; },
+    get dirty() { return dirty(); },
+    /** Today's counts and caps: { day, puts, gets, recs, manual } and CAPS. */
+    get budget() { return budget.state; },
+    caps: CAPS,
+    /** A recording saved here that waits for tomorrow's upload allowance. */
+    isQueued: (id) => queued.has(id),
     get lastSynced() { return lastSynced; },
     get enabled() { return !!code; },
     onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
@@ -286,28 +418,61 @@ export function createSync(app, { base = 'api/', retryMs = 5000, debounceMs = 25
       code = null;
       clearTimeout(timer);
       clearTimeout(retryTimer);
+      clearTimeout(safety);
+      clearTimeout(tomorrow);
+      safety = null;
+      tomorrow = null;
       try { await app.store.setKV(SYNC_KEY, null); } catch { /* ignore */ }
       setStatus('off');
     },
 
-    /** Something changed locally. Recordings and resets push at once; progress and settings debounce. */
+    /**
+     * Something changed locally. Recordings, resets and imports sync at once; progress, sessions,
+     * readiness, settings and the blend switch wait for the next push (see the top of this file).
+     */
     changed(kind) {
       if (!code) return;
-      // The ready-to-blend switch rides along like settings (debounced, in the same state push).
       if (kind === 'recording' || kind === 'reset' || kind === 'import') { run(); return; }
-      if (running) { again = true; return; }
-      clearTimeout(timer);
-      timer = null;
-      timer = setTimeout(() => run(false), kind === 'settings' || kind === 'blend' ? Math.min(debounceMs, 1000) : debounceMs);
+      changes += 1;
+      armSafety();
     },
 
-    now: () => run(),
+    /** Push what is new now, reusing the last fetched server doc (a lesson block or the lesson ended). */
+    flush() {
+      if (!code) return Promise.resolve(status);
+      return run(false);
+    },
+
+    /** The parent area opened: push, and fetch the server doc if the last one is over a minute old. */
+    parentOpened() {
+      if (!code) return Promise.resolve(status);
+      return run(!known || Date.now() - known.at > freshMs);
+    },
+
+    /** A lesson is being played (true) or not: the safety net waits for its blocks meanwhile. */
+    setLesson(on) {
+      lessonOn = !!on;
+      if (lessonOn) { clearTimeout(safety); safety = null; } else armSafety();
+    },
+
+    /** The page is hidden or unloading. */
+    away: () => pushAway(),
+
+    /** The parent's "Sync now": may go past today's caps, at most 3 times a day. */
+    now() {
+      if (budget.allows('manual')) { budget.spend('manual'); manualNext = true; }
+      return run();
+    },
 
     start() {
       if (typeof document !== 'undefined') {
-        document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') run(); });
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') run();
+          else pushAway();
+        });
       }
       if (typeof window !== 'undefined') {
+        window.addEventListener('pagehide', () => pushAway());
         window.addEventListener('online', () => { retryDelay = retryMs; run(); });
         window.addEventListener('pageshow', (e) => { if (e.persisted) run(); });
       }

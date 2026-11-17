@@ -86,9 +86,42 @@ button:focus-visible { outline: 4px solid var(--accent); outline-offset: 4px; }
 .gate.holding .gate-ring circle { animation: gate-fill var(--hold, 2000ms) linear forwards; }
 @keyframes gate-fill { to { stroke-dashoffset: 0; } }
 
-.dots { display: flex; justify-content: center; gap: 14px; }
-.dot { width: 18px; height: 18px; border-radius: 50%; background: var(--line); transition: background 0.4s; }
-.dot.on { background: var(--accent); }
+/* The lesson's progress: one calm bar, with a small mark between blocks. */
+.lesson-bar, .lesson-bar-slot { justify-self: center; width: min(420px, 60%); height: 14px; }
+.lesson-bar { position: relative; border-radius: 999px; background: var(--line); overflow: hidden; }
+.lesson-fill { position: absolute; inset: 0 auto 0 0; border-radius: 999px; background: var(--accent); opacity: 0.75; transition: width 1.2s ease-out; }
+.lesson-mark { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1.5px; background: var(--bg); }
+
+/* "Answered with help": a small, calm hand on the answer for a moment. */
+.helped-mark {
+  position: absolute; left: -10px; top: -10px; width: 52px; height: 52px; border-radius: 50%;
+  display: grid; place-items: center; font: 28px/1 var(--emoji-font);
+  background: #fff; box-shadow: 0 3px 0 var(--line); pointer-events: none;
+  animation: helped-fade 1.6s ease-out forwards;
+}
+@keyframes helped-fade { 0% { opacity: 0; } 15% { opacity: 1; } 75% { opacity: 1; } 100% { opacity: 0; } }
+.ready-row { position: relative; }
+
+/* Wiggle break between blocks: a big friendly picture, a calm countdown ring, tap or OK to carry on. */
+.break-center { display: flex; align-items: center; justify-content: center; min-height: 0; }
+.break-skip {
+  position: relative; display: grid; place-items: center;
+  width: min(62vmin, 460px); aspect-ratio: 1; border: 0; border-radius: 50%;
+  background: var(--card); box-shadow: 0 12px 0 var(--line); padding: 0;
+}
+.break-pic { font: min(30vmin, 220px)/1 var(--emoji-font); animation: wiggle-soft 2.4s ease-in-out infinite; }
+@keyframes wiggle-soft { 25% { transform: rotate(-6deg); } 75% { transform: rotate(6deg); } }
+.break-ring {
+  position: absolute; inset: -14px; border-radius: 50%;
+  background: conic-gradient(#f0b48a calc(var(--left) * 360deg), transparent 0);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 12px), #000 calc(100% - 11px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 12px), #000 calc(100% - 11px));
+}
+.break-secs {
+  position: absolute; right: 8%; bottom: 8%; min-width: 64px; padding: 6px 12px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--ink); font-weight: 700; font-size: 24px;
+}
+.break-prompt { font-size: 18px; color: var(--ink); }
 
 .prompt {
   margin: 0;
@@ -330,6 +363,8 @@ button:focus-visible { outline: 4px solid var(--accent); outline-offset: 4px; }
 
 /* ---------- motion ---------- */
 @media (prefers-reduced-motion: reduce) {
+  .break-pic { animation: none; }
+  .helped-mark { animation: none; }
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
   .choice.glow { box-shadow: 0 0 0 14px rgba(255, 197, 61, 0.55), 0 10px 0 var(--line); }
   .gate.holding .gate-ring circle { animation-duration: var(--hold, 2000ms) !important; }
@@ -549,8 +584,14 @@ html.tv .topbar-spacer { width: 11vh; }
 html.tv .gate { width: 9vh; height: 9vh; padding: 1.8vh; opacity: 1; color: #b0927a; }
 html.tv .gate .icon { width: 5.4vh; height: 5.4vh; }
 html.tv .gate .gate-ring { width: 9vh; height: 9vh; }
-html.tv .dots { gap: 1.8vh; }
-html.tv .dot { width: 2.6vh; height: 2.6vh; }
+html.tv .lesson-bar, html.tv .lesson-bar-slot { width: 46vw; height: 1.8vh; }
+html.tv .lesson-mark { width: 0.4vh; margin-left: -0.2vh; }
+html.tv .helped-mark { width: 8vh; height: 8vh; font-size: 4.6vh; left: -1.5vh; top: -1.5vh; }
+html.tv .break-skip { width: 56vh; box-shadow: 0 1.4vh 0 var(--line); }
+html.tv .break-pic { font-size: 30vh; }
+html.tv .break-ring { inset: -2vh; }
+html.tv .break-secs { font-size: 3.6vh; min-width: 9vh; padding: 0.8vh 1.6vh; }
+html.tv .break-prompt { font-size: 3.6vh; }
 html.tv .prompt { font-size: 3.4vh; line-height: 1.3; color: var(--ink); min-height: 4.4vh; max-width: 82vw; margin: 0 auto; }
 
 html.tv .screen.child :focus { transform: scale(1.06); transition: transform 0.15s ease-out; z-index: 2; }
@@ -620,3 +661,27 @@ html.tv .round.reading.checking .read-choices .choice .emoji { font-size: 20vh; 
 html.tv .lpc-name { font-size: 15px; }
 html.tv .read-word.fast .gtile:nth-child(2) { border-left-width: 0.8vh; } html.tv .read-word.fast .gtile:nth-last-child(3) { border-right-width: 0.8vh; }
 html.tv .round.reading.checking .read-area { gap: 5vh; }
+
+/* ---------- lessons and answer speed (parent area) ---------- */
+:root { --chart-3: #2f8a5b; }
+.p-row-label { min-width: 200px; }
+.p-small { font-size: 14px; }
+.lesson-card { border: 3px solid var(--accent-soft); }
+.p-btn.big { min-height: 72px; padding: 12px 28px; font-size: 20px; flex: 1 1 220px; }
+.end-why { gap: 16px; }
+.help-note { font-size: 14px; }
+.tk-signal { background: var(--accent-soft); border-radius: 12px; padding: 10px 14px; }
+.tk-speed { fill: none; stroke-width: 3; stroke-linejoin: round; }
+.tk-speed.s1 { stroke: var(--chart-1); }
+.tk-speed.s2 { stroke: var(--chart-2); stroke-dasharray: 7 5; }
+.tk-speed.s3 { stroke: var(--chart-3); stroke-dasharray: 2 4; }
+.tk-sdot.s1 { fill: var(--chart-1); }
+.tk-sdot.s2 { fill: var(--chart-2); }
+.tk-sdot.s3 { fill: var(--chart-3); }
+.tk-key.sp1 { border-top: 3px solid var(--chart-1); }
+.tk-key.sp2 { border-top: 3px dashed var(--chart-2); margin-left: 0; }
+.tk-key.sp3 { border-top: 3px dotted var(--chart-3); }
+.tk-better { font-style: italic; }
+.tk-nowrap { white-space: nowrap; }
+.tk-done-bar { display: inline-block; vertical-align: middle; width: 56px; height: 8px; border-radius: 99px; background: var(--line); overflow: hidden; }
+.tk-done-bar > span { display: block; height: 100%; background: var(--good); }

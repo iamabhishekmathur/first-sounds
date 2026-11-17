@@ -1,14 +1,25 @@
-// Child screens: home, the "Hear it" / "See it" rounds, the readiness bonus round, and "all done".
-// Once stage 3 is unlocked, every third round is a reading round (js/read-round.js).
+// Child screens: home, lessons (blocks of Hear it, See it, Read it and mixed review, with a wiggle
+// break between blocks), the readiness bonus round, and "all done".
 // Nothing on these screens needs reading; the one line of small text is a prompt for the parent.
+// The lesson rules (blocks, breaks, timing) are pure functions in js/lesson.js; answer times are
+// measured with js/timing.js on the app's active clock (hidden and parent-area time left out).
 
 import { h, mount, setMode, holdGate, icon } from './ui.js';
-import { planRound, recordRound, readinessEligible, planReadiness, canPlay } from './logic.js';
+import {
+  planRound, recordRound, amendRound, readinessEligible, planReadiness, canPlay, maxLearningFor, maxNewFor,
+} from './logic.js';
 import * as audio from './audio.js';
-import { newId, MAX_WRONG_TAPS } from './syncdoc.js';
+import { newId, MAX_WRONG_TAPS, LESSON_DEFAULT } from './syncdoc.js';
 import { TV } from './tv.js';
-import { readingUnlock, readingSlots, planReading, READ_STAGE } from './reading.js';
+import { readingUnlock, planReading, READ_STAGE } from './reading.js';
 import { renderReading } from './read-round.js';
+import { createRoundTimer, timingFields } from './timing.js';
+import { attachHelpHold, showHelped } from './help.js';
+import {
+  blockCount, nextBlock, stageFigures, mixStages, blockOver, lessonFraction, wiggleAt, effectiveLength, adaptLength,
+  MINUTE_MS, BLOCK_MINUTES, BREAK_MS, READINESS_AT, IDLE_MINUTES, AWAY_MINUTES,
+} from './lesson.js';
+import { histOf } from './rollup.js';
 
 const RESOLVE_DELAY = 2200;
 const TAP = TV ? 'choose' : 'tap'; // the parent prompt's verb: the TV has a remote, not a touch screen
@@ -24,25 +35,139 @@ export function readingState(app) {
   });
 }
 
-/** Adds a played round to the session record and saves the record into app.sessions. */
+/** Lesson timing, with the test hooks ?minuteMs, ?breakMs and ?blockRounds (see js/app.js). */
+function lessonTiming(app) {
+  const o = app.lessonOpts || {};
+  const minuteMs = o.minuteMs > 0 ? o.minuteMs : MINUTE_MS;
+  return {
+    blockMs: BLOCK_MINUTES * minuteMs,
+    breakMs: o.breakMs >= 0 && o.breakMs != null ? o.breakMs : Math.round((BREAK_MS * minuteMs) / MINUTE_MS),
+    blockRounds: o.blockRounds > 0 ? o.blockRounds : 0,
+    // Not scaled by ?minuteMs (short test lessons must not count as idle): ?idleMs and ?awayMs.
+    idleMs: o.idleMs > 0 ? o.idleMs : IDLE_MINUTES * MINUTE_MS,
+    awayMs: o.awayMs > 0 ? o.awayMs : AWAY_MINUTES * MINUTE_MS,
+  };
+}
+
+/** Played time and the share of the lesson done, as of active-clock time `at`. */
+function playedAt(s, at) {
+  const b = s.block;
+  const cur = b && !s.inBreak ? Math.max(0, at - b.startActive) : 0;
+  const ms = s.playedMs + cur;
+  const t = s.timing;
+  const frac = !b ? 0 : s.inBreak ? (b.i + 1) / s.count
+    : lessonFraction({ index: b.i, count: s.count, elapsedMs: cur, blockMs: t.blockMs, rounds: b.rounds, blockRounds: t.blockRounds });
+  return { actual: Math.round((ms / (t.blockMs / BLOCK_MINUTES)) * 10) / 10, frac: Math.round(Math.min(1, frac) * 100) / 100 };
+}
+
+/** The effective lesson length after a lesson ended (js/lesson.js adaptLength), saved and synced. */
+function updateLength(app) {
+  const res = adaptLength({ chosen: app.settings.lessonMinutes, adapt: app.lessonAdapt, lessons: app.sessions, now: Date.now() });
+  if (!res.changed) return;
+  app.lessonAdapt = res.adapt;
+  app.save('adapt');
+}
+
+/** After the start found a lesson closed mid-way (now recorded as abandoned). */
+export function updateLengthAfterAbandon(app) { updateLength(app); }
+
+/** The lesson has ended (any way): its record is final, the device forgets it was playing. */
+function closeLesson(app, s, ended, reason = null) {
+  s.live = false;
+  const r = s.record;
+  r.ended = ended;
+  if (reason) r.reason = reason;
+  saveRecord(app, s);
+  app.store?.setKV('lesson', null).catch(() => {});
+  app.sync?.setLesson?.(false);
+  if (r.rounds) updateLength(app);
+  if (!app.sync?.enabled) app.rollUp?.(null); // without sync, roll up on the device alone
+}
+
+function figures(app) {
+  return stageFigures({
+    data: app.data, recorded: app.recorded(), progress: app.progress,
+    reading: app.reading && app.reading.data, readingUnlocked: readingState(app).unlocked,
+  });
+}
+
+/** The lesson record (one session) saved into app.sessions, once it has a round. */
+function saveRecord(app, s) {
+  const r = s.record;
+  if (!r.rounds) return;
+  const copy = { ...r, stages: [...r.stages], blocks: r.blocks.map((b) => ({ ...b })) };
+  app.sessions = [...(app.sessions || []).filter((x) => x.id !== r.id), copy];
+  app.save('sessions');
+}
+
+/** Adds a played round to the lesson record and its block, and saves both with the progress. */
 function noteSessionRound(app, s, stage, firstTry, t, practised = false) {
   const r = s.record;
   r.rounds += 1;
+  s.lastAnswerActive = app.clock.now();
   if (firstTry) r.correct += 1;
   if (practised) r.practised = (r.practised || 0) + 1;
   r.end = Math.max(r.start, t);
   if (!r.stages.includes(stage)) r.stages = [...r.stages, stage].sort();
-  const copy = { ...r, stages: [...r.stages] };
-  app.sessions = [...(app.sessions || []).filter((x) => x.id !== r.id), copy];
+  s.done += 1;
+  if (s.block) {
+    s.block.rounds += 1;
+    s.blockRec.rounds = s.block.rounds;
+    s.blockRec.end = Math.max(s.blockRec.start, t);
+  }
+  // Kept up to date, so a lesson that is abandoned (or whose page is closed) has them as of its last answer.
+  Object.assign(r, playedAt(s, s.lastAnswerActive));
+  app.save('progress');
+  saveRecord(app, s);
+  updateBars(app);
+}
+
+/* ---------- the lesson progress bar ---------- */
+
+function fraction(app, s) {
+  if (!s || s.over) return 1;
+  const b = s.block;
+  if (!b) return 0;
+  if (s.inBreak) return Math.min(1, (b.i + 1) / s.count);
+  const t = s.timing;
+  return lessonFraction({ index: b.i, count: s.count, elapsedMs: app.clock.now() - b.startActive, blockMs: t.blockMs, rounds: b.rounds, blockRounds: t.blockRounds });
+}
+
+function lessonBar(app, s) {
+  const pct = Math.round(fraction(app, s) * 100);
+  const marks = Array.from({ length: s.count - 1 }, (_, i) => h('span', { class: 'lesson-mark', style: `left:${(((i + 1) / s.count) * 100).toFixed(2)}%` }));
+  return h('div', {
+    class: 'lesson-bar', 'data-testid': 'lesson-bar', role: 'progressbar', 'aria-label': 'How far through the lesson',
+    'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(pct), 'data-blocks': String(s.count),
+  }, h('span', { class: 'lesson-fill', style: `width:${pct}%` }), marks);
+}
+
+/** Moves every bar on screen to where the lesson is now (after a round, and every few seconds). */
+function updateBars(app) {
+  const s = app.session;
+  if (!s || !s.record) return;
+  const pct = Math.round(fraction(app, s) * 100);
+  for (const el of document.querySelectorAll('#app .lesson-bar')) {
+    el.setAttribute('aria-valuenow', String(pct));
+    const fill = el.querySelector('.lesson-fill');
+    if (fill) fill.style.width = `${pct}%`;
+  }
+}
+
+let barTimer = null;
+function tickBars(app) {
+  if (barTimer) return;
+  barTimer = setInterval(() => {
+    if (checkAbandon(app)) return;
+    if (!app.session || !app.session.live) { if (!app.suspended) { clearInterval(barTimer); barTimer = null; } return; }
+    updateBars(app);
+  }, 2000);
 }
 
 function topbar(app, s) {
   const gate = holdGate(() => app.go('parentMenu'));
-  const dots = s
-    ? h('div', { class: 'dots', 'aria-hidden': 'true' },
-      Array.from({ length: s.total }, (_, i) => h('span', { class: `dot${i < s.done ? ' on' : ''}` })))
-    : h('div', { class: 'dots' });
-  return h('div', { class: 'topbar' }, gate, dots, h('span', { class: 'topbar-spacer' }));
+  const bar = s && s.record ? lessonBar(app, s) : h('div', { class: 'lesson-bar-slot' });
+  return h('div', { class: 'topbar' }, gate, bar, h('span', { class: 'topbar-spacer' }));
 }
 
 function prompt(text, ...extra) {
@@ -82,74 +207,262 @@ function tvWaiting(app) {
 export function startSession(app) {
   // This runs inside the tap, which is what unlocks audio and speech on iPad Safari.
   audio.unlock();
-  const total = app.settings.roundsPerSession;
-  const s = {
-    total, done: 0, lastId: null, lastWord: null, lastWordId: null, newCount: { 1: 0, 2: 0, 3: 0 },
-    readinessDone: false, readinessAt: Math.floor(total / 2), readSlots: readingSlots(total),
-  };
-  // The session record for the parent's Tracker. Saved from its first played round on, and updated
-  // after every round; it rides along with the round's (debounced) progress push.
+  // The effective length: the parent's choice, shortened while lessons keep stopping early.
+  const minutes = effectiveLength(app.settings.lessonMinutes || LESSON_DEFAULT, app.lessonAdapt);
   const now = Date.now();
-  s.record = { id: newId(), d: app.today(), start: now, end: now, stages: [], rounds: 0, correct: 0 };
+  const s = {
+    minutes, count: blockCount(minutes), timing: lessonTiming(app), live: true, over: false,
+    playedMs: 0, lastAnswerActive: app.clock.now(), lastInput: app.clock.now(),
+    block: null, blockRec: null, inBreak: false, done: 0, mixTurn: 0,
+    lastId: null, lastWord: null, lastWordId: null, recent: [], newCount: { 1: 0, 2: 0, 3: 0 },
+    maxLearning: maxLearningFor(minutes), maxNew: maxNewFor(minutes),
+    readinessDone: false, timer: null, resume: null,
+  };
+  // The lesson record for the parent's Tracker: one session, with its blocks. Saved from its first
+  // played round on, and updated after every round; it is pushed with the progress at block ends.
+  s.record = { id: newId(), d: app.today(), start: now, end: now, stages: [], rounds: 0, correct: 0, minutes, blocks: [], actual: 0, frac: 0 };
   app.session = s;
-  next(app, s);
+  // Remembered on this device until the lesson ends: if the page is closed meanwhile, the next start
+  // records the lesson as abandoned (at its last answer).
+  app.store?.setKV('lesson', { id: s.record.id }).catch(() => {});
+  app.sync?.setLesson?.(true);
+  tickBars(app);
+  startBlock(app, s);
 }
 
 function alive(app, s) { return app.session === s; }
 
+/** Pauses the lesson while the parent area is open (the gate). The round waits where it was. */
+export function suspendLesson(app) {
+  const s = app.session;
+  if (!s || !s.live) return false;
+  app.suspended = s;
+  app.session = null;
+  app.clock.pause('parent');
+  return true;
+}
+
+/** Back from the parent area into the lesson: the same round (or the next one). */
+export function resumeLesson(app) {
+  const s = app.suspended;
+  if (!s) return false;
+  app.suspended = null;
+  app.clock.resume('parent');
+  app.session = s;
+  app.screen = 'lesson';
+  const go = s.resume || (() => next(app, s));
+  s.resume = null;
+  go();
+  return true;
+}
+
+/**
+ * "End lesson now" (parent menu): everything played is kept, and the child sees "all done".
+ * reason: 'tired' (tired or lost interest: counts like an abandoned lesson for the lesson length)
+ * or 'interrupted' (a phone call, dinner: does not count).
+ */
+export function endLessonEarly(app, reason = 'interrupted') {
+  const s = app.suspended || app.session;
+  if (!s || !s.live) return false;
+  app.suspended = null;
+  if (app.clock.isPaused('parent')) app.clock.resume('parent');
+  app.session = s;
+  app.screen = 'lesson';
+  const now = Date.now();
+  if (s.blockRec) s.blockRec.end = Math.max(s.blockRec.start, now);
+  s.record.end = Math.max(s.record.end, now);
+  Object.assign(s.record, playedAt(s, app.clock.now()));
+  closeLesson(app, s, 'early', reason === 'tired' ? 'tired' : 'interrupted');
+  done(app, s);
+  return true;
+}
+
+/**
+ * Abandoned: no input for 5 minutes, or the page hidden for more than 10. Recorded at the last
+ * answer (its time, played minutes and share), and the child screen goes quietly back home.
+ */
+export function abandonLesson(app) {
+  const s = app.suspended || app.session;
+  if (!s || !s.live) return false;
+  app.suspended = null;
+  if (app.clock.isPaused('parent')) app.clock.resume('parent');
+  closeLesson(app, s, 'abandoned');
+  app.session = null;
+  app.go(document.body.dataset.mode === 'child' ? 'home' : app.screen); // quietly home (or the parent page, redrawn)
+  app.sync?.flush?.('lesson');
+  return true;
+}
+
+/** Called every few seconds and when the page comes back: is the lesson idle or long away? */
+export function checkAbandon(app, { awayMs = 0 } = {}) {
+  const s = app.suspended || app.session;
+  if (!s || !s.live) return false;
+  const t = s.timing;
+  if (awayMs > t.awayMs) return abandonLesson(app);
+  if (app.session === s && !s.inBreak && app.clock.now() - s.lastInput > t.idleMs) return abandonLesson(app);
+  return false;
+}
+
+/** Any press or key during a lesson (it is not idle). */
+export function noteInput(app) {
+  const s = app.session;
+  if (s && s.live) s.lastInput = app.clock.now();
+}
+
+function startBlock(app, s) {
+  if (!alive(app, s)) return;
+  s.inBreak = false;
+  const b = nextBlock({ stages: figures(app), prev: s.block ? s.block.stage : null, count: s.count });
+  if (!b) { finishEmpty(app, s); return; }
+  const i = s.block ? s.block.i + 1 : 0;
+  s.block = { ...b, i, startActive: app.clock.now(), rounds: 0 };
+  const now = Date.now();
+  s.blockRec = { i, stage: b.stage, start: now, end: now, rounds: 0 };
+  s.record.blocks.push(s.blockRec);
+  next(app, s);
+}
+
+/** The block's answer times as a histogram (for "answer time through the lesson", kept with the lesson). */
+function blockHist(app, s) {
+  const b = s.blockRec;
+  const rts = [];
+  for (const st of ['s1', 's2', 's3']) {
+    for (const hist of Object.values(app.progress[st] || {})) {
+      for (const r of hist) {
+        if (r && r.ses === s.record.id && r.t >= b.start && r.t <= Date.now() && typeof r.rt === 'number' && !r.interrupted && r.rt <= 60000 && !r.p) rts.push(r.rt);
+      }
+    }
+  }
+  const h = histOf(rts);
+  let last = h.length - 1;
+  while (last >= 0 && !h[last]) last--;
+  return h.slice(0, last + 1);
+}
+
+/** Nothing can be played: "all done" if the lesson had rounds, else back home. */
+function finishEmpty(app, s) {
+  if (s.done) { closeLesson(app, s, 'completed'); done(app, s); return; }
+  closeLesson(app, s, 'abandoned');
+  app.go('home');
+}
+
+function endBlock(app, s) {
+  const now = Date.now();
+  s.playedMs += Math.max(0, app.clock.now() - s.block.startActive);
+  s.inBreak = true; // the block is over (a break, or the end)
+  s.blockRec.h = blockHist(app, s);
+  s.blockRec.end = Math.max(s.blockRec.start, now);
+  s.record.end = Math.max(s.record.end, now);
+  if (s.block.i + 1 >= s.count) {
+    Object.assign(s.record, { actual: playedAt(s, app.clock.now()).actual, frac: 1 });
+    closeLesson(app, s, 'completed');
+    done(app, s);
+    return;
+  }
+  saveRecord(app, s);
+  app.sync?.flush?.('block'); // one push per block: see js/sync.js
+  wiggleBreak(app, s);
+}
+
 function next(app, s) {
   if (!alive(app, s)) return;
-  if (s.done >= s.total) { done(app, s); return; }
-  if (!s.readinessDone && s.done === s.readinessAt) {
+  s.resume = null;
+  s.timer = null;
+  const b = s.block;
+  const t = s.timing;
+  if (blockOver({ elapsedMs: app.clock.now() - b.startActive, blockMs: t.blockMs, rounds: b.rounds, blockRounds: t.blockRounds })) {
+    endBlock(app, s);
+    return;
+  }
+  if (!s.readinessDone && fraction(app, s) >= READINESS_AT) {
+    // The readiness bonus round, at most once a day, inside a block; it is not one of its rounds.
     s.readinessDone = true;
     if (readinessEligible({ data: app.data, recorded: app.recorded(), progress: app.progress, results: app.readiness, today: app.today() })) {
       readiness(app, s);
       return;
     }
   }
-  if (s.readSlots.has(s.done) && readingState(app).unlocked) {
+  let stage = b.stage;
+  if (stage === 'mix') {
+    const turn = mixStages(figures(app));
+    stage = turn.length ? turn[s.mixTurn++ % turn.length] : 1;
+  }
+  if (playStage(app, s, stage, b.review)) return;
+  // Nothing to play in that stage just now (for example only new words left and this lesson's
+  // share used): another stage instead.
+  for (const other of [2, 1, 3]) if (other !== stage && playStage(app, s, other, false)) return;
+  finishEmpty(app, s);
+}
+
+function playStage(app, s, stage, review) {
+  const more = { review, recent: s.recent, maxLearning: s.maxLearning, maxNew: s.maxNew };
+  if (stage === READ_STAGE) {
+    if (!readingState(app).unlocked) return false;
     const plan = planReading({
       reading: app.reading.data, progress: app.progress, recorded: app.recorded(), rng: app.rng,
-      newThisSession: s.newCount[3], lastId: s.lastWordId,
+      newThisSession: s.newCount[3], lastId: s.lastWordId, ...more,
     });
-    if (plan) {
-      if (plan.reason === 'new') s.newCount[3] += 1;
-      s.lastWordId = plan.word.id;
-      renderReading(app, s, plan, {
-        alive: () => alive(app, s),
-        topbar: () => topbar(app, s),
-        next: () => next(app, s),
-        noteRound: (firstTry, t, practised) => {
-          noteSessionRound(app, s, READ_STAGE, firstTry, t, practised);
-          app.save('progress');
-          app.save('sessions');
-          s.done += 1;
-          document.querySelectorAll('#app .dot').forEach((d, i) => d.classList.toggle('on', i < s.done));
-        },
-      });
-      return;
-    }
+    if (!plan) return false;
+    if (plan.reason === 'new') s.newCount[3] += 1;
+    s.lastWordId = plan.word.id;
+    s.recent.push(plan.word.id);
+    const ctx = {
+      alive: () => alive(app, s),
+      topbar: () => topbar(app, s),
+      next: () => next(app, s),
+      noteRound: (firstTry, t, practised) => noteSessionRound(app, s, READ_STAGE, firstTry, t, practised),
+    };
+    const show = () => { s.resume = show; renderReading(app, s, plan, ctx); };
+    show();
+    return true;
   }
   const round = planRound({
     data: app.data, recorded: app.recorded(), progress: app.progress, rng: app.rng,
-    lastId: s.lastId, lastWord: s.lastWord, newCount: s.newCount,
+    lastId: s.lastId, lastWord: s.lastWord, newCount: s.newCount, stage, ...more,
   });
-  if (!round) { app.go('home'); return; }
+  if (!round) return false;
   if (round.reason === 'new') s.newCount[round.stage] += 1;
   s.lastId = round.target.id;
+  s.recent.push(round.target.id);
   const answer = round.choices.find((c) => c.correct);
   s.lastWord = answer.word || null;
   renderRound(app, s, round);
+  return true;
+}
+
+/** Taps on the screen beside the answers count as "moves" (like D-pad moves on the TV). */
+function countStrayTaps(screen, s, answers) {
+  screen.addEventListener('pointerdown', (e) => {
+    if (!s.timer || !(e.target instanceof Element)) return;
+    if (e.target.closest(`${answers}, [data-testid="replay"], .gate, .speaker`)) return;
+    s.timer.move();
+  });
 }
 
 function renderRound(app, s, round) {
   setMode('child');
   const rec = app.recordings.get(round.target.id);
-  const playTarget = () => audio.playRecording(rec);
   const speak = (w) => audio.speakWord(w, app.settings.speakWords);
+  const timer = createRoundTimer(app.clock, () => app.hiddenSeq);
+  s.timer = timer;
   let wrongs = 0;
   const wrongTaps = []; // what was tapped wrongly, for the Tracker's mix-ups
   let resolved = false;
+  let answer = null; // { id, pressAt, helped } once answered
+  // The answer window opens at the end of the first play of the target sound (rt counts from there).
+  let firstPlay = false;
+  const playTarget = () => audio.playRecording(rec);
+  const playFirst = () => {
+    if (firstPlay) return false;
+    firstPlay = true;
+    Promise.resolve(playTarget()).catch(() => {}).then(() => timer.start());
+    return true;
+  };
+  const replay = () => {
+    if (playFirst()) return;
+    if (!resolved) timer.replay();
+    playTarget();
+  };
 
   const choiceEls = round.choices.map((ch) => {
     const inner = ch.kind === 'word'
@@ -170,27 +483,45 @@ function renderRound(app, s, round) {
       el.append(sp);
       if (TV) { el.__nav = { down: sp }; sp.__nav = { up: el }; } // on the remote: Down from a picture to its speaker
     }
+    // Hold for about a second on the right answer: "answered with help" (before the click handler).
+    attachHelpHold(el, { now: () => app.clock.now(), onHeld: (via, pressAt) => onHeld(el, ch, pressAt) });
     el.addEventListener('click', () => onTap(el, ch));
     return el;
   });
   const correctEl = choiceEls[round.choices.findIndex((c) => c.correct)];
 
-  function onTap(el, ch) {
+  function onHeld(el, ch, pressAt) {
+    if (!ch.correct || !alive(app, s)) return false;
+    if (!resolved) { onTap(el, ch, { helped: true, at: pressAt }); return true; }
+    // Already answered by this same press (OK on the remote answers on the way down): mark it.
+    if (answer && !answer.helped && answer.pressAt >= pressAt) {
+      answer.helped = true;
+      app.progress = amendRound(app.progress, round.stage, round.target.id, answer.id, { helped: 1 });
+      app.save('progress');
+      showHelped(el);
+      return true;
+    }
+    return false;
+  }
+
+  function onTap(el, ch, how = {}) {
     if (!alive(app, s)) return;
     if (resolved) { if (ch.kind === 'word') speak(ch.word); return; }
     if (ch.correct) {
       resolved = true;
-      const extra = { id: newId(), t: Date.now(), ses: s.record.id };
+      const at = how.at ?? app.clock.now();
+      const m = timer.finish(at);
+      s.timer = null;
+      const extra = { id: newId(), t: Date.now(), ses: s.record.id, ...timingFields(m, how.helped) };
       if (wrongTaps.length) extra.wrong = wrongTaps;
+      answer = { id: extra.id, pressAt: at, helped: !!how.helped };
       app.progress = recordRound(app.progress, round.stage, round.target.id, wrongs === 0, app.today(), extra);
       noteSessionRound(app, s, round.stage, wrongs === 0, extra.t);
-      app.save('progress');
-      app.save('sessions');
-      s.done += 1;
       el.classList.remove('glow');
       el.classList.add('happy');
+      if (how.helped) showHelped(el);
       screen.classList.add('resolved');
-      screen.querySelectorAll('.dot').forEach((d, i) => d.classList.toggle('on', i < s.done));
+      screen.dataset.rt = String(m.rt);
       audio.tone('happy');
       if (ch.kind === 'word') setTimeout(() => alive(app, s) && speak(ch.word), 500);
       setTimeout(() => next(app, s), RESOLVE_DELAY);
@@ -214,14 +545,14 @@ function renderRound(app, s, round) {
   if (round.mode === 'see-letter') {
     lead = h('button', {
       class: 'lead-letter', type: 'button', 'data-testid': 'replay', 'aria-label': 'hear the sound',
-      onclick: () => { lead.classList.remove('invite'); playTarget(); },
+      onclick: () => { lead.classList.remove('invite'); replay(); },
     }, h('span', { class: 'letter' }, round.target.graphemes[0]));
     lead.classList.add('invite');
     text = `${TV ? 'Press OK on the letter' : 'Tap the letter'} to hear it, then find the picture that ${POSITION_PHRASE[round.position] || POSITION_PHRASE.start}.`;
   } else {
     lead = h('button', {
       class: 'replay', type: 'button', 'data-testid': 'replay', 'aria-label': 'hear the sound again',
-      onclick: () => playTarget(),
+      onclick: () => replay(),
     }, icon('speaker'));
     text = round.mode === 'hear'
       ? `Listen, then ${TAP} the picture that ${POSITION_PHRASE[round.position] || POSITION_PHRASE.start}.`
@@ -236,8 +567,60 @@ function renderRound(app, s, round) {
   topbar(app, s),
   h('div', { class: 'play-area' }, h('div', { class: 'lead' }, lead), h('div', { class: `choices n${choiceEls.length}` }, choiceEls)),
   prompt(text));
+  countStrayTaps(screen, s, '.choice, .lead-letter');
   mount(screen);
-  if (round.mode !== 'see-letter') setTimeout(() => alive(app, s) && playTarget(), 350);
+  if (round.mode !== 'see-letter') setTimeout(() => alive(app, s) && playFirst(), 350);
+
+  // Back from the parent area: the same round, with its sound again (the time away is not counted).
+  s.resume = () => {
+    if (resolved) { next(app, s); return; }
+    setMode('child');
+    s.timer = timer;
+    mount(screen);
+    if (round.mode !== 'see-letter') setTimeout(() => alive(app, s) && (firstPlay ? playTarget() : playFirst()), 350);
+  };
+}
+
+/* ---------- wiggle break between blocks ---------- */
+
+let wiggleTurn = null;
+
+function wiggleBreak(app, s) {
+  setMode('child');
+  s.inBreak = true;
+  if (wiggleTurn == null) wiggleTurn = Math.floor(app.rng() * 1000);
+  const w = wiggleAt(wiggleTurn++);
+  const total = s.timing.breakMs;
+  const from = app.clock.now();
+  let gone = false;
+  const secs = h('span', { class: 'break-secs', 'data-testid': 'break-secs' }, String(Math.ceil(total / 1000)));
+  const ring = h('span', { class: 'break-ring', 'aria-hidden': 'true', style: '--left:1' });
+  const go = () => {
+    if (gone || !alive(app, s)) return;
+    gone = true;
+    clearInterval(tick);
+    startBlock(app, s);
+  };
+  const skip = h('button', {
+    class: 'break-skip', type: 'button', 'data-testid': 'break-skip', 'data-autofocus': TV,
+    'aria-label': `Wiggle break: ${w.text} ${TV ? 'Press OK' : 'Tap'} to carry on.`, onclick: go,
+  }, h('span', { class: 'break-pic', 'aria-hidden': 'true' }, w.emoji), ring, secs);
+  const screen = h('section', { class: 'screen child wiggle-break', 'data-screen': 'break', 'data-block': String(s.block.i) },
+    topbar(app, s),
+    h('div', { class: 'break-center' }, skip),
+    h('p', { class: 'prompt break-prompt', 'data-testid': 'break-prompt' }, h('strong', {}, 'Wiggle break! '), w.text, ` ${TV ? 'Press OK' : 'Tap'} to carry on.`));
+  // A tap anywhere but the gear carries on too.
+  screen.addEventListener('click', (e) => { if (e.target instanceof Element && !e.target.closest('.gate')) go(); });
+  mount(screen);
+  const tick = setInterval(() => {
+    if (!alive(app, s)) { clearInterval(tick); return; }
+    const left = Math.max(0, total - (app.clock.now() - from));
+    secs.textContent = String(Math.ceil(left / 1000));
+    ring.style.setProperty('--left', total ? (left / total).toFixed(3) : '0');
+    if (left <= 0) go();
+  }, total > 4000 ? 250 : 50);
+  if (w.sound && app.recordings.has(w.sound)) setTimeout(() => alive(app, s) && !gone && audio.playRecording(app.recordings.get(w.sound)), 700);
+  s.resume = () => { gone = true; clearInterval(tick); startBlock(app, s); }; // back from the parent area: carry on
 }
 
 /* ---------- readiness bonus round ---------- */
@@ -292,34 +675,72 @@ function readiness(app, s) {
   function phase2() {
     if (!alive(app, s)) return;
     let answered = false;
+    let result = null; // { id, pressAt, helped }
+    // The answer time counts from when the question is shown.
+    const timer = createRoundTimer(app.clock, () => app.hiddenSeq);
+    timer.start();
+    s.timer = timer;
+    const choose = (row, order, how = {}) => {
+      if (answered || !alive(app, s)) return;
+      answered = true;
+      const at = how.at ?? app.clock.now();
+      const m = timer.finish(at);
+      s.timer = null;
+      const id = newId();
+      result = { id, pressAt: at, helped: !!how.helped };
+      app.readiness = [...app.readiness, {
+        id, d: app.today(), pair: `${a.name}+${b.name}`, asked: word(plan.ask), chose: word(order), correct: order === plan.ask, at: Date.now(),
+        ...timingFields(m, how.helped),
+      }];
+      app.save('readiness');
+      row.classList.add('happy'); // whatever the child picks, the response is the same gentle one
+      if (how.helped) showHelped(row);
+      audio.tone('happy');
+      setTimeout(() => next(app, s), 1800);
+    };
     const rows = plan.rows.map((order) => {
       const row = h('button', {
         class: 'ready-row', type: 'button', 'data-order': order, 'aria-label': word(order), 'data-autofocus': TV && order === plan.rows[0],
-        onclick: () => {
-          if (answered || !alive(app, s)) return;
-          answered = true;
-          app.readiness = [...app.readiness, {
-            id: newId(), d: app.today(), pair: `${a.name}+${b.name}`, asked: word(plan.ask), chose: word(order), correct: order === plan.ask, at: Date.now(),
-          }];
-          app.save('readiness');
-          row.classList.add('happy'); // whatever the child picks, the response is the same gentle one
-          audio.tone('happy');
-          setTimeout(() => next(app, s), 1800);
-        },
       }, ...pairEls(order));
+      attachHelpHold(row, {
+        now: () => app.clock.now(),
+        onHeld: (via, pressAt) => {
+          if (!alive(app, s)) return false;
+          if (!answered) { choose(row, order, { helped: true, at: pressAt }); return true; }
+          if (result && !result.helped && result.pressAt >= pressAt) {
+            result.helped = true;
+            app.readiness = app.readiness.map((r) => (r.id === result.id ? { ...r, helped: 1 } : r));
+            app.save('readiness');
+            showHelped(row);
+            return true;
+          }
+          return false;
+        },
+      });
+      row.addEventListener('click', () => choose(row, order));
       return row;
     });
-    mount(h('section', { class: 'screen child readiness', 'data-screen': 'readiness', 'data-phase': '2', 'data-ask': plan.ask },
+    const screen = h('section', { class: 'screen child readiness', 'data-screen': 'readiness', 'data-phase': '2', 'data-ask': plan.ask },
       topbar(app, s),
       h('div', { class: 'ready-rows' }, rows),
-      prompt(`Which one is ${word(plan.ask)}?`)));
+      prompt(`Which one is ${word(plan.ask)}?`));
+    countStrayTaps(screen, s, '.ready-row');
+    mount(screen);
+    s.resume = () => { if (answered) next(app, s); else { setMode('child'); s.timer = timer; mount(screen); } };
   }
+  s.resume = () => readiness(app, s);
 }
 
 /* ---------- all done ---------- */
 
 function done(app, s) {
   setMode('child');
+  if (s.live) closeLesson(app, s, 'completed');
+  s.over = true;
+  s.inBreak = false;
+  s.timer = null;
+  s.resume = null;
+  app.sync?.flush?.('lesson'); // the lesson's last push
   audio.tone('done');
   const again = h('button', {
     class: 'big-play again', type: 'button', 'aria-label': 'Play again', 'data-testid': 'play-again',

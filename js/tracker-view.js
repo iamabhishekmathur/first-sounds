@@ -9,6 +9,7 @@ import { compactPath } from './course-view.js';
 import {
   summary, dailySeries, solidOverTime, recentSessions, soundRows, sortRows, SORTS, mixUps,
   recordingStatus, shortDay, relativeDay, lengthText,
+  speedSummary, dailySpeed, speedRows, speedByBlock, abandonment,
 } from './tracker.js';
 
 const STATUS_LABEL = { not_started: 'not started', learning: 'learning', solid: 'solid' };
@@ -108,6 +109,52 @@ function solidChart(series, total) {
     + labels + hits + xLabels(series, x), 'chart-solid');
 }
 
+/** "3.2 s" */
+const secs = (ms) => (ms == null ? '–' : `${(ms / 1000).toFixed(1)} s`);
+
+/** Daily median answer time per stage (lines), in seconds. Lower is better. */
+function speedChart(series) {
+  const stages = [1, 2, 3].filter((st) => series.some((d) => d[st] != null));
+  const maxMs = Math.max(4000, ...series.flatMap((d) => stages.map((st) => d[st] || 0)));
+  const max = niceMax(Math.ceil(maxMs / 1000));
+  const GUT = 74;
+  const band = (PW - GUT) / series.length;
+  const x = (i) => M.l + band * i + band / 2;
+  const y = (v) => M.t + PH - (v / max) * PH;
+  let body = frame([0, max / 2, max], y, (v) => `${v} s`);
+  const labels = [];
+  for (const st of stages) {
+    const pts = series.map((d, i) => ({ i, v: d[st] == null ? null : d[st] / 1000, d })).filter((p) => p.v != null);
+    if (pts.length > 1) body += `<polyline class="tk-speed s${st}" points="${pts.map((p) => `${x(p.i)},${y(p.v)}`).join(' ')}"/>`;
+    body += pts.map((p) => `<g><circle class="tk-sdot s${st}" cx="${x(p.i)}" cy="${y(p.v)}" r="4.5"/><title>${esc(`${shortDay(p.d.d)}, ${STAGE_NAME[st]}: typical answer ${p.v.toFixed(1)} s (${plural(p.d.n[st], 'round')})`)}</title></g>`).join('');
+    const last = pts[pts.length - 1];
+    if (last) labels.push({ st, y: y(last.v) + 4, text: `${STAGE_NAME[st]} ${last.v.toFixed(1)} s` });
+  }
+  labels.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < labels.length; i++) if (labels[i].y - labels[i - 1].y < 15) labels[i].y = labels[i - 1].y + 15;
+  body += labels.map((l) => `<text class="tk-val" x="${x(series.length - 1) + 8}" y="${Math.min(M.t + PH + 10, Math.max(M.t + 4, l.y))}">${esc(l.text)}</text>`).join('');
+  body += `<text class="tk-ax tk-better" x="${M.l + 4}" y="${M.t + 10}">lower is better ↓</text>`;
+  return svg('Typical (median) answer time per day for each stage, last 30 days. Lower is better.', body + xLabels(series, x), 'chart-speed');
+}
+
+/** Median answer time in each 5-minute block of the lessons (bars). */
+function blockChart(rows) {
+  const max = niceMax(Math.ceil(Math.max(4000, ...rows.map((r) => r.median || 0)) / 1000));
+  const band = PW / Math.max(rows.length, 6);
+  const x = (i) => M.l + band * i + band / 2;
+  const y = (v) => M.t + PH - (v / max) * PH;
+  const bw = Math.max(10, band - 18);
+  const bars = rows.map((r, i) => {
+    if (r.median == null) return '';
+    const v = r.median / 1000;
+    return `<g><rect class="tk-bar" x="${x(i) - bw / 2}" y="${y(v)}" width="${bw}" height="${M.t + PH - y(v)}" rx="4"/>`
+      + `<text class="tk-val" x="${x(i)}" y="${y(v) - 6}" text-anchor="middle">${esc(v.toFixed(1))} s</text>`
+      + `<text class="tk-ax" x="${x(i)}" y="${H - 8}" text-anchor="middle">${esc(r.label)}</text>`
+      + `<title>${esc(`${r.label} into the lesson: typical answer ${v.toFixed(1)} s (${plural(r.rounds, 'round')})`)}</title></g>`;
+  }).join('');
+  return svg('Typical answer time by 5-minute block of the lesson, last 14 days. Lower is better.', frame([0, max / 2, max], y, (v) => `${v} s`) + bars, 'chart-blocks');
+}
+
 /* ---------- sections ---------- */
 
 function stat(label, value, sub, testid) {
@@ -132,10 +179,68 @@ function summarySection(app, sm) {
     stat('Days practised', `${sm.days7} of the last 7`, `${sm.days30} of the last 30`, 'stat-days'),
     stat('Sessions', sm.sessions ? `${plural(sm.sessions, 'session')}` : 'none yet',
       sm.sessions ? `${plural(sm.minutes, 'minute')} in all, since ${shortDay(sm.firstSession)}` : 'recorded from now on', 'stat-sessions'),
-    stat('Right first time, last 7 days', pct(a), compare, 'stat-accuracy'),
+    stat('Right first time, last 7 days', pct(a), `${compare}. With an adult on the remote this is nearly always high: see answer speed`, 'stat-accuracy'),
     stat('Solid in Hear it', `${sm.solid[1].solid} of ${sm.solid[1].total} sounds`, `${sm.solid[1].learning} learning`, 'stat-solid-1'),
     stat('Solid in See it', `${sm.solid[2].solid} of ${sm.solid[2].total} sounds`, `${sm.solid[2].learning} learning`, 'stat-solid-2'),
-    stat('Readiness check', ready, `needs a right answer on ${r.needed} separate days`, 'stat-readiness'));
+    stat('Readiness check', ready, `needs a right answer on ${r.needed} separate days`, 'stat-readiness'),
+    abandonStat(app));
+}
+
+function abandonStat(app) {
+  const a = abandonment(app.sessions, app.today(), 14);
+  return stat('Lessons stopped early, last 14 days', a.rate == null ? '–' : `${Math.round(a.rate * 100)}%`,
+    a.lessons ? `${a.abandoned} of ${plural(a.lessons, 'lesson')} (not counting interruptions)` : 'no lessons yet', 'stat-abandon');
+}
+
+const TREND_TEXT = { faster: 'faster', slower: 'slower', steady: 'about the same' };
+
+function speedSection(app, sp, series, blocks) {
+  const stages = [1, 2, 3].filter((st) => sp[st].now.rounds || sp[st].prev.rounds);
+  const stat1 = (st) => {
+    const x = sp[st];
+    const sub = x.prev.median == null ? (x.now.rounds ? `${plural(x.now.rounds, 'round')}; no answer times the 7 days before` : 'no answer times this week')
+      : x.now.median == null ? `no play this week (${secs(x.prev.median)} the week before)`
+        : `${TREND_TEXT[x.trend]}: ${secs(x.prev.median)} the 7 days before`;
+    return stat(`Typical answer time, ${STAGE_NAME[st]}, last 7 days`, secs(x.now.median), sub, `stat-speed-${st}`);
+  };
+  return h('section', { class: 'p-card', 'data-testid': 'tracker-speed' },
+    h('h2', {}, 'Answer speed'),
+    h('p', { class: 'p-sub tk-signal', 'data-testid': 'speed-note' }, h('strong', {}, 'Speed is the main signal. '),
+      'When an adult holds the remote and only presses the right answer, nearly every round is "right first time", so accuracy (shown further down) says little. How quickly your child answers does: it should come down as sounds become familiar. Times leave out rounds that were interrupted (the screen was off, or over a minute).'),
+    stages.length
+      ? h('div', { class: 'tk-stats', 'data-testid': 'speed-summary' }, stages.map(stat1))
+      : h('p', { class: 'p-muted' }, 'No answer times yet: they are recorded from this version on.'),
+    stages.length ? h('div', { class: 'tk-charts' },
+      h('div', {}, h('h3', {}, 'Typical answer time per day (lower is better)'),
+        h('p', { class: 'tk-legend' }, [1, 2, 3].filter((st) => series.some((d) => d[st] != null)).map((st) => [h('span', { class: `tk-key sp${st}` }), ` ${STAGE_NAME[st]}  `])),
+        speedChart(series)),
+      h('div', { 'data-testid': 'tracker-blocks' }, h('h3', {}, 'Answer time through the lesson, last 14 days'),
+        blocks.length > 1
+          ? [blockChart(blocks), h('p', { class: 'p-muted' }, 'Each bar is a 5-minute part of the lesson. Answers getting slower towards the end can mean attention is dropping: a shorter lesson may suit better.')]
+          : h('p', { class: 'p-muted' }, blocks.length ? `Only the first 5 minutes so far (typical answer ${secs(blocks[0].median)}). Longer lessons show how answers change as the lesson goes on.` : 'Shown once lessons have answer times.'))) : null,
+    h('details', { class: 'p-details' }, h('summary', {}, 'Show the numbers for each day'),
+      h('table', { class: 'p-table tk-small' },
+        h('thead', {}, h('tr', {}, ['Date', ...[1, 2, 3].map((st) => STAGE_NAME[st])].map((t) => h('th', {}, t)))),
+        h('tbody', {}, series.map((d) => h('tr', {}, h('td', {}, shortDay(d.d)), [1, 2, 3].map((st) => h('td', {}, d[st] == null ? '–' : `${secs(d[st])} (${d.n[st]})`)))).reverse()))));
+}
+
+function speedTableSection(app, rows) {
+  const name = (r) => (r.stage === 3 ? r.id.slice(2) : soundName(app, r.id));
+  const arrow = { faster: '↓ faster', slower: '↑ slower', steady: '→ steady' };
+  return h('section', { class: 'p-card', 'data-testid': 'tracker-speed-table' },
+    h('h2', {}, 'Answer time per sound and word'),
+    h('p', { class: 'p-sub' }, 'The typical (median) answer time of the last 6 rounds, compared with the 6 before; how often the sound was played again per round; and how many of those rounds you marked "helped" (hold OK, or press and hold, on the answer). Slowest first.'),
+    rows.length
+      ? h('div', { class: 'tk-scroll' }, h('table', { class: 'p-table tk-speed-table' },
+        h('thead', {}, h('tr', {}, ['Sound or word', 'Stage', 'Typical answer', 'Trend', 'Replays per round', 'Helped'].map((t) => h('th', {}, t)))),
+        h('tbody', {}, rows.map((r) => h('tr', { 'data-item': r.id, 'data-stage': String(r.stage) },
+          h('td', {}, h('span', { class: 'p-g' }, name(r))),
+          h('td', {}, STAGE_NAME[r.stage]),
+          h('td', { 'data-testid': `rt-${r.stage}-${r.id}` }, `${secs(r.median)}`, h('small', { class: 'p-muted' }, ` (${plural(r.rounds, 'round')})`)),
+          h('td', {}, r.trend ? arrow[r.trend] : '–'),
+          h('td', {}, r.replays ? r.replays.toFixed(1) : '0'),
+          h('td', {}, r.helped ? `${Math.round(r.helped * 100)}%` : '–'))))))
+      : h('p', { class: 'p-muted' }, 'No answer times yet.'));
 }
 
 function overTimeSection(app, series, solid, total) {
@@ -168,12 +273,26 @@ function sessionsSection(app, list) {
       h('p', { class: 'p-muted' }, 'No sessions recorded yet. Each time your child taps Play, the session is recorded here (from this version of the app on). Earlier play still counts in the daily figures above.'));
   }
   return h('section', { class: 'p-card', 'data-testid': 'tracker-sessions' },
-    h('h2', {}, 'Recent sessions'),
+    h('h2', {}, 'Recent lessons'),
     h('div', { class: 'tk-scroll' }, h('table', { class: 'p-table' },
-      h('thead', {}, h('tr', {}, ['Date', 'Time', 'Length', 'Stage', 'Rounds', 'Right first time'].map((t) => h('th', {}, t)))),
+      h('thead', {}, h('tr', {}, ['Date', 'Time', 'Length', 'Completed', 'Blocks', 'Rounds', 'Right first time'].map((t) => h('th', {}, t)))),
       h('tbody', {}, list.map((s) => h('tr', { 'data-session': s.id },
-        h('td', {}, relativeDay(s.d, app.today()) || shortDay(s.d)), h('td', {}, `${s.part}, ${s.clock}`), h('td', {}, lengthText(s.minutes)),
-        h('td', {}, stageText(s.stages)), h('td', {}, String(s.rounds)), h('td', {}, `${s.correct} of ${s.rounds}`)))))));
+        h('td', {}, relativeDay(s.d, app.today()) || shortDay(s.d)), h('td', { class: 'tk-nowrap' }, s.clock, h('br'), h('small', { class: 'p-muted' }, s.part)),
+        h('td', { class: 'tk-nowrap' }, s.planned ? `${Math.round(s.actual ?? s.minutes)} of ${s.planned} min` : lengthText(s.minutes)),
+        completionCell(s),
+        h('td', {}, s.blocks.length ? s.blocks.map((b) => (b === 'mix' ? 'Mixed' : STAGE_NAME[b])).join(', ') : stageText(s.stages)),
+        h('td', {}, String(s.rounds)), h('td', {}, `${s.correct} of ${s.rounds}`)))))));
+}
+
+const ENDED = { completed: 'completed', abandoned: 'abandoned', tired: 'ended: tired', interrupted: 'ended: interrupted' };
+
+function completionCell(s) {
+  if (s.frac == null && !s.ended) return h('td', { class: 'p-muted' }, '–');
+  const p = Math.round((s.frac ?? 0) * 100);
+  const how = s.ended === 'early' ? ENDED[s.reason] || 'ended early' : ENDED[s.ended] || 'in progress';
+  return h('td', { 'data-testid': 'completion' },
+    h('span', { class: 'tk-done-bar', role: 'img', 'aria-label': `${p}% completed` }, h('span', { style: `width:${p}%` })),
+    ` ${p}% `, h('small', { class: 'p-muted' }, how));
 }
 
 function trendCell(row) {
@@ -279,21 +398,28 @@ function emptySection(app) {
 
 export function trackerView(app) {
   const today = app.today();
-  const sm = summary({ data: app.data, progress: app.progress, sessions: app.sessions, readiness: app.readiness, today });
+  const roll = app.rollup || {};
+  const sm = summary({ data: app.data, progress: app.progress, sessions: app.sessions, readiness: app.readiness, today, lessonDays: roll.lessonDays });
   const back = { label: 'Parent area', go: () => app.go('parentMenu') };
   if (!sm.hasPlay) {
     page('tracker', 'Tracker', { back }, ...storageNotices(app), compactPath(app), emptySection(app), recordingsSection(app));
     return;
   }
-  const series = dailySeries(app.progress, app.sessions, today, 30);
+  const series = dailySeries(app.progress, app.sessions, today, 30, roll.lessonDays);
+  const speed = speedSummary({ progress: app.progress, agg: roll.agg, days: roll.days, today });
+  const speedSeries = dailySpeed({ progress: app.progress, agg: roll.agg, days: roll.days, today, n: 30 });
+  const blocks = speedByBlock({ progress: app.progress, sessions: app.sessions, today, days: 14 });
+  const rows = [1, 2, 3].flatMap((st) => speedRows(app.progress, st)).sort((a, b) => b.median - a.median);
   const solid = solidOverTime(app.data, app.progress, today, 30);
   page('tracker', 'Tracker', { back },
     ...storageNotices(app),
     compactPath(app),
+    speedSection(app, speed, speedSeries, blocks),
     summarySection(app, sm),
+    speedTableSection(app, rows),
     overTimeSection(app, series, solid, sm.solid[1].total),
     sessionsSection(app, recentSessions(app.sessions, 10)),
-    soundsSection(app, soundRows(app.data, app.progress, app.recorded())),
+    soundsSection(app, soundRows(app.data, app.progress, app.recorded(), roll.agg)),
     mixUpsSection(app, mixUps(app.progress, 8)),
     recordingsSection(app));
 }

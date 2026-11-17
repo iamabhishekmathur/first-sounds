@@ -6,8 +6,12 @@
 const DB_VERSION = 1;
 // "sessions" and "blend" (the parent's ready-to-blend switch) were added later: older stores and
 // backups simply have none (read as [] and null).
-export const KV_KEYS = ['settings', 'progress', 'readiness', 'sessions', 'blend', 'meta'];
-const DEVICE_KEYS = ['sync']; // kept on this device: not exported, and kept when a backup is imported
+// "adapt" (the effective lesson length) and "rollup" (daily aggregates of older rounds and lessons)
+// came with lessons: older stores and backups have none (read as null).
+export const KV_KEYS = ['settings', 'progress', 'readiness', 'sessions', 'blend', 'adapt', 'rollup', 'meta'];
+// Kept on this device: not exported, and kept when a backup is imported. "lesson": the lesson being
+// played here (to record it as abandoned if the page is closed).
+const DEVICE_KEYS = ['sync', 'lesson'];
 
 function req2promise(req) {
   return new Promise((resolve, reject) => {
@@ -112,6 +116,7 @@ function makeStore(b, problem) {
       await b.put('kv', { s1: {}, s2: {}, s3: {} }, 'progress');
       await b.put('kv', [], 'readiness');
       await b.put('kv', [], 'sessions');
+      await b.put('kv', null, 'rollup');
     },
 
     async exportBackup() {

@@ -10,8 +10,11 @@ import { checkBackup } from './storage.js';
 import { STATUS_TEXT } from './sync.js';
 import { TV } from './tv.js';
 import { wordsToRecord, stretched, unsolidSounds, blendReady, READINESS_DAYS_NEEDED } from './reading.js';
-import { ROUNDS_MIN, ROUNDS_MAX } from './syncdoc.js';
-import { readingState } from './game.js';
+import { LESSON_LENGTHS } from './syncdoc.js';
+import { QUICK_PRESETS, QUICK_DEFAULT_MS } from './logic.js';
+import { readingState, endLessonEarly } from './game.js';
+import { helpLine } from './help.js';
+import { effectiveLength } from './lesson.js';
 
 const STATUS_LABEL = { not_started: 'not started', learning: 'learning', solid: 'solid' };
 
@@ -112,9 +115,21 @@ function syncCard(app, where) {
           class: 'p-btn', type: 'button', 'data-testid': 'sync-forget',
           onclick: async () => { await sync.forget(); app.go(where === 'welcome' ? 'welcome' : where === 'tv' ? 'tvSetup' : 'parentMenu'); },
         }, 'Stop syncing on this device')),
-      h('p', { class: 'p-muted' }, 'Stopping keeps everything on this device and on the server.'));
+      h('p', { class: 'p-muted' }, 'Stopping keeps everything on this device and on the server.'),
+      budgetLine(sync));
   }
   return card;
+}
+
+/** "Server saves today: N of 12" (the daily caps, js/budget.js). */
+function budgetLine(sync) {
+  const b = sync.budget;
+  const c = sync.caps;
+  return h('p', { class: 'p-muted p-small', 'data-testid': 'sync-budget' },
+    `Server saves today: ${b.puts} of ${c.puts}. `,
+    b.puts >= c.puts || b.gets >= c.gets
+      ? `Today's limit is reached, so changes are kept on this device and go out tomorrow; "Sync now" can still send them (${Math.max(0, c.manual - b.manual)} of ${c.manual} left today).`
+      : 'A daily limit keeps the family within the free server plan.');
 }
 
 export function page(screenName, title, { back } = {}, ...kids) {
@@ -162,7 +177,7 @@ export function readingNote(app) {
 function blendNotice(app) {
   const st = readingState(app);
   if (!st.ready) return null;
-  if (st.unlocked) return notice('good', h('span', { 'data-testid': 'reading-on' }, `Reading is on: every third round is a reading round (${st.available.length} word${st.available.length === 1 ? '' : 's'} ready).`));
+  if (st.unlocked) return notice('good', h('span', { 'data-testid': 'reading-on' }, `Reading is on: lessons have Read it blocks${st.available.length >= 2 ? '' : ' once 2 words are ready'} (${st.available.length} word${st.available.length === 1 ? '' : 's'} ready).`));
   const how = st.byCheck ? `Your child picked the right order in the readiness check on ${st.days} different days.` : 'You turned on "ready to blend" in Settings.';
   return notice('good', how, ' ', st.hasData
     ? (TV ? 'Reading starts once a word is ready: its sounds solid in See it and recorded on the iPad or laptop (studio, Words tab).' : 'Reading starts once a word is ready: its sounds solid in See it and recorded by you (Recording studio, Words tab).')
@@ -189,7 +204,7 @@ export function welcome(app) {
     h('ul', { class: 'p-points' },
       h('li', {}, h('strong', {}, 'Sounds, not letter names. '), 'Say "mmm", never "em".'),
       h('li', {}, h('strong', {}, 'Pure sounds. '), 'A hummed "mmm" and a clipped "b", never "muh" or "buh". Each sound card has a tip.'),
-      h('li', {}, h('strong', {}, 'Short and kind. '), '3 to 5 minutes together. A wrong tap is never punished.')),
+      h('li', {}, h('strong', {}, 'Kind and playful. '), 'Lessons of 5 to 30 minutes, in parts of about 5 minutes with a wiggle break between them. A wrong tap is never punished.')),
     h('p', {}, `To start playing you only need group 1: ${first.total} sounds, about two minutes of recording. Later groups open for your child as you record them and as earlier sounds become solid.`),
     h('div', { class: 'p-actions' },
       h('button', { class: 'p-btn primary', type: 'button', 'data-testid': 'start-recording', onclick: () => app.go('studio', { group: first.group }) }, 'Record group 1')),
@@ -215,6 +230,37 @@ export function tvSetup(app) {
 
 /* ---------- parent menu ---------- */
 
+/** While a lesson is paused in the parent area: carry on, or end it now (everything is kept). */
+function lessonCard(app) {
+  const s = app.suspended;
+  if (!s || !s.live) return null;
+  const why = h('div', { 'data-testid': 'end-why' });
+  const played = Math.round(Math.max(0, Date.now() - s.record.start) / 60000);
+  return h('div', { class: 'p-card lesson-card', 'data-testid': 'lesson-card' },
+    h('h2', {}, 'A lesson is in progress'),
+    h('p', {}, `${s.minutes}-minute lesson, block ${(s.block ? s.block.i : 0) + 1} of ${s.count}, ${s.record.rounds} round${s.record.rounds === 1 ? '' : 's'} so far${played ? ` (started ${played} min ago)` : ''}. It is paused while you are here.`),
+    h('div', { class: 'p-actions' },
+      h('button', { class: 'p-btn primary', type: 'button', 'data-testid': 'resume-lesson', 'data-autofocus': '', onclick: () => app.go('home') }, 'Back to the lesson'),
+      h('button', { class: 'p-btn', type: 'button', 'data-testid': 'end-lesson', onclick: () => askWhy() }, 'End lesson now')),
+    why,
+    h('p', { class: 'p-muted' }, 'Ending now saves everything played and shows your child the "all done" screen.'));
+  function askWhy() {
+    const end = (reason) => { app.screen = 'lesson'; endLessonEarly(app, reason); app.sync?.flush(); };
+    why.replaceChildren(
+      h('p', {}, 'Why are you ending it? This helps choose the right lesson length.'),
+      h('div', { class: 'p-actions end-why' },
+        h('button', { class: 'p-btn big', type: 'button', 'data-testid': 'end-tired', 'data-autofocus': '', onclick: () => end('tired') }, 'Tired / lost interest'),
+        h('button', { class: 'p-btn big', type: 'button', 'data-testid': 'end-interrupted', onclick: () => end('interrupted') }, 'Interrupted')),
+      h('p', { class: 'p-muted' }, '"Interrupted" (a phone call, dinner) does not count towards shortening lessons.'));
+    why.querySelector('[data-testid="end-tired"]').focus();
+  }
+}
+
+/** The one line about the "answered with help" marker. */
+function helpNote() {
+  return h('p', { class: 'p-muted help-note', 'data-testid': 'help-note' }, helpLine(TV));
+}
+
 function tvMenu(app) {
   const groups = groupProgress(app.data, app.recorded());
   const playable = canPlay(app.data, app.recorded(), app.progress);
@@ -225,13 +271,15 @@ function tvMenu(app) {
     blendNotice(app),
     readingNote(app),
     !playable ? notice('info', 'Record all of group 1 on the iPad or laptop to start playing here.') : null,
+    lessonCard(app),
     h('div', { class: 'p-tiles' },
       tile('Learning path', 'Where your child is on the whole journey', () => app.go('path'), 'open-path'),
-      tile('Tracker', 'Practice days, sessions, accuracy, mix-ups', () => app.go('tracker'), 'open-tracker'),
+      tile('Tracker', 'Answer times, practice days, lessons, mix-ups', () => app.go('tracker'), 'open-tracker'),
       tile('Progress', 'Per sound, per stage, and readiness', () => app.go('progress'), 'open-progress'),
-      tile('Settings', 'Word speech, session length, ready to blend', () => app.go('settings'), 'open-settings')),
+      tile('Settings', 'Lesson length, quick answers, word speech, ready to blend', () => app.go('settings'), 'open-settings')),
     h('div', { class: 'p-actions' },
-      h('button', { class: 'p-btn primary', type: 'button', 'data-testid': 'back-to-child', 'data-autofocus': '', onclick: () => app.go('home') }, 'Back to the child screen')),
+      h('button', { class: 'p-btn primary', type: 'button', 'data-testid': 'back-to-child', 'data-autofocus': app.suspended ? null : '', onclick: () => app.go('home') }, app.suspended ? 'Back to the lesson' : 'Back to the child screen')),
+    helpNote(),
     syncCard(app, 'menu'),
     h('div', { class: 'p-card', 'data-testid': 'tv-record-note' },
       h('h2', {}, 'Recording'),
@@ -250,14 +298,16 @@ export function menu(app) {
     blendNotice(app),
     readingNote(app),
     !playable ? notice('info', 'Record all of group 1 to start playing.') : null,
+    lessonCard(app),
     h('div', { class: 'p-tiles' },
       tile('Recording studio', `${recordedTotal} of ${app.data.sounds.length} sounds recorded${wordsRecordedText(app)}`, () => app.go('studio'), 'open-studio'),
       tile('Learning path', 'Where your child is on the whole journey', () => app.go('path'), 'open-path'),
-      tile('Tracker', 'Practice days, sessions, accuracy, mix-ups', () => app.go('tracker'), 'open-tracker'),
+      tile('Tracker', 'Answer times, practice days, lessons, mix-ups', () => app.go('tracker'), 'open-tracker'),
       tile('Progress', 'Per sound, per stage, and readiness', () => app.go('progress'), 'open-progress'),
-      tile('Settings and backup', 'Word speech, session length, ready to blend, export and import', () => app.go('settings'), 'open-settings')),
+      tile('Settings and backup', 'Lesson length, quick answers, word speech, ready to blend, export and import', () => app.go('settings'), 'open-settings')),
     h('div', { class: 'p-actions' },
-      h('button', { class: 'p-btn primary', type: 'button', 'data-testid': 'back-to-child', onclick: () => app.go('home') }, 'Back to the child screen')),
+      h('button', { class: 'p-btn primary', type: 'button', 'data-testid': 'back-to-child', onclick: () => app.go('home') }, app.suspended ? 'Back to the lesson' : 'Back to the child screen')),
+    helpNote(),
     syncCard(app, 'menu'),
     dataWarnings(app));
 }
@@ -317,7 +367,10 @@ export function studio(app, opts = {}) {
   }
 
   function savedLine(rec) {
-    return rec ? h('p', { class: 'st-meta' }, rec.trimmed ? `Saved, ${(rec.durationMs / 1000).toFixed(1)} s after trimming silence.` : 'Saved (silence could not be trimmed on this device).') : null;
+    if (!rec) return null;
+    const queued = app.sync && app.sync.isQueued && app.sync.isQueued(rec.id);
+    return h('p', { class: 'st-meta' }, rec.trimmed ? `Saved, ${(rec.durationMs / 1000).toFixed(1)} s after trimming silence.` : 'Saved (silence could not be trimmed on this device).',
+      queued ? h('span', { 'data-testid': 'upload-tomorrow' }, ' Saved on this device; will upload tomorrow (today\'s upload limit is reached).') : null);
   }
 
   function tabsEl(gp) {
@@ -554,7 +607,7 @@ export function progressView(app) {
   const byDate = readinessByDate(app.readiness);
   const passed = readinessPassedDays(app.readiness);
   page('progress', 'Progress', { back: { label: 'Parent area', go: () => app.go('parentMenu') } },
-    h('p', { class: 'p-sub' }, 'A sound is solid when at least 5 of its last 6 rounds were right first time, across at least 2 different days. "See it" opens for a sound once it is solid in "Hear it".'),
+    h('p', { class: 'p-sub' }, `A sound is solid when at least 5 of its last 6 rounds were good, across at least 2 different days. A good round is right first time, answered quickly (within ${quickText(app, 'sounds')}, see Settings), and not marked as helped. Rounds from before answer times were recorded count when right first time. "See it" opens for a sound once it is solid in "Hear it".`),
     h('p', { class: 'p-sub' }, `Mode is where the sound is in the picture word your child looks for: at the start when at least ${MIN_WORDS_FOR_MODE} picture words start with it, otherwise at the end, otherwise anywhere in the word. It is worked out from the word list.`),
     passed >= READINESS_DAYS_NEEDED ? notice('good', `Passed the readiness check on ${passed} different days: your child is ready to blend, so reading is open (see the Learning path).`) : null,
     h('h2', {}, 'Sounds'),
@@ -643,9 +696,52 @@ function importControl(app) {
   return h('div', { class: 'p-import' }, h('label', { class: 'p-label' }, 'Restore from a backup file ', input), confirmBox, status);
 }
 
+const WHY_TEXT = { 'stopped-early': 'shortened because 2 of the last 3 lessons stopped early' };
+
+/** Back to the parent's chosen length, and the adjustment history starts again. */
+function resetLength(app) {
+  const now = Date.now();
+  app.lessonAdapt = { minutes: app.settings.lessonMinutes, at: now, since: now };
+  app.save('adapt');
+}
+
+/** "Lesson length: 15 min (you chose 20; shortened because ...)" with a way back to the choice. */
+function effectiveLine(app) {
+  const eff = effectiveLength(app.settings.lessonMinutes, app.lessonAdapt);
+  const chosen = app.settings.lessonMinutes;
+  if (eff === chosen) {
+    return h('p', { class: 'p-sub', 'data-testid': 'effective-length' }, `Lesson length: ${eff} min. If 2 of 3 lessons in a row stop early (or the child tires), lessons get 5 minutes shorter for a while, and grow back after 3 good lessons on different days, never above your choice.`);
+  }
+  return h('div', { class: 'p-sub', 'data-testid': 'effective-length' },
+    h('p', {}, h('strong', {}, `Lesson length: ${eff} min`), ` (you chose ${chosen}; ${WHY_TEXT[app.lessonAdapt && app.lessonAdapt.why] || WHY_TEXT['stopped-early']}). It grows back by one step after 3 completed lessons on different days.`),
+    h('div', { class: 'p-actions' }, h('button', {
+      class: 'p-btn', type: 'button', 'data-testid': 'length-reset', onclick: () => { resetLength(app); app.go('settings'); },
+    }, `Go back to ${chosen} minutes`)));
+}
+
+function quickOptions(kind) {
+  return [['auto', `Auto (${QUICK_DEFAULT_MS[kind] / 1000} seconds for now)`], ...QUICK_PRESETS.map((n) => [String(n), `${n} seconds`])];
+}
+
+/** "5 seconds" (the threshold in use for sounds or reading). */
+export function quickText(app, kind) {
+  const v = kind === 'reading' ? app.settings.quickReading : app.settings.quickSounds;
+  const n = QUICK_PRESETS.includes(Number(v)) ? Number(v) : QUICK_DEFAULT_MS[kind] / 1000;
+  return `${n} seconds`;
+}
+
+function select(testid, options, value, onchange) {
+  const el = h('select', { class: 'p-select', 'data-testid': testid, onchange: (e) => onchange(e.target.value) },
+    options.map(([v, label]) => {
+      const o = h('option', { value: v }, label);
+      if (v === value) o.selected = true;
+      return o;
+    }));
+  return el;
+}
+
 export function settings(app) {
   const save = () => app.save('settings');
-  const roundsOut = h('output', { 'data-testid': 'rounds-value' }, String(app.settings.roundsPerSession));
   const resetBox = h('div', {});
   const exportStatus = h('p', { class: 'p-sub', 'data-testid': 'export-status' });
 
@@ -686,6 +782,27 @@ export function settings(app) {
 
   page('settings', TV ? 'Settings' : 'Settings and backup', { back: { label: 'Parent area', go: () => app.go('parentMenu') } },
     ...storageNotices(app),
+    h('div', { class: 'p-card', 'data-testid': 'game-settings' },
+      h('h2', {}, 'Lessons'),
+      h('label', { class: 'p-row' },
+        h('span', { class: 'p-row-label' }, 'Lesson length'),
+        select('lesson-length', LESSON_LENGTHS.map((m) => [String(m), `${m} minutes`]), String(app.settings.lessonMinutes), (v) => {
+          app.settings.lessonMinutes = Number(v);
+          save();
+          resetLength(app); // a new choice starts the adjustment afresh
+          app.go('settings');
+        })),
+      effectiveLine(app),
+      h('p', { class: 'p-muted' }, `A lesson is made of blocks of about 5 minutes (${LESSON_LENGTHS.map((m) => `${m} min: ${Math.max(1, Math.round(m / 5))}`).join(', ')}), each ending after a round. Blocks take turns between Hear it, See it, Read it (once reading has started) and a mixed review, with a wiggle break of about 45 seconds between them. You can end a lesson early from the parent area.`),
+      h('h3', {}, 'Quick answer within'),
+      h('p', { class: 'p-muted' }, 'When an adult holds the remote and only presses the right answer, nearly every round is right first time. So a round counts towards "solid" only when it is also answered quickly: within this time of the sound (or the pictures, in Read it).'),
+      h('label', { class: 'p-row' },
+        h('span', { class: 'p-row-label' }, 'Sounds (Hear it, See it)'),
+        select('quick-sounds', quickOptions('sounds'), String(app.settings.quickSounds), (v) => { app.settings.quickSounds = v === 'auto' ? 'auto' : Number(v); save(); })),
+      h('label', { class: 'p-row' },
+        h('span', { class: 'p-row-label' }, 'Reading (Read it)'),
+        select('quick-reading', quickOptions('reading'), String(app.settings.quickReading), (v) => { app.settings.quickReading = v === 'auto' ? 'auto' : Number(v); save(); })),
+      helpNote()),
     h('div', { class: 'p-card' },
       h('h2', {}, 'Game'),
       h('label', { class: 'p-row' },
@@ -693,15 +810,7 @@ export function settings(app) {
           type: 'checkbox', checked: app.settings.speakWords, 'data-testid': 'speak-words',
           onchange: (e) => { app.settings.speakWords = e.target.checked; save(); },
         }),
-        h('span', {}, `Say whole words aloud (device voice) when a picture or its speaker is ${TV ? 'chosen' : 'tapped'}. Single sounds always use your recordings.`)),
-      h('label', { class: 'p-row' },
-        h('span', {}, 'Rounds per session'),
-        h('input', {
-          type: 'range', min: String(ROUNDS_MIN), max: String(ROUNDS_MAX), step: '1', value: String(app.settings.roundsPerSession), 'data-testid': 'rounds',
-          oninput: (e) => { app.settings.roundsPerSession = Number(e.target.value); roundsOut.textContent = e.target.value; save(); },
-        }),
-        roundsOut),
-      h('p', { class: 'p-muted' }, 'About 3 to 5 minutes is plenty at this age. Once reading has started, every third round is a reading round.')),
+        h('span', {}, `Say whole words aloud (device voice) when a picture or its speaker is ${TV ? 'chosen' : 'tapped'}. Single sounds always use your recordings.`))),
     blendCard(app),
     TV ? null : h('div', { class: 'p-card' }, // no backups on the TV: they are made on the iPad or laptop
       h('h2', {}, 'Backup'),

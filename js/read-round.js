@@ -5,11 +5,13 @@
 // The rules (timings, slide, distractor, scheduling) are pure functions in js/reading.js.
 
 import { h, mount, setMode, icon } from './ui.js';
-import { recordRound } from './logic.js';
+import { recordRound, amendRound } from './logic.js';
 import { graphemeTimings, slideDecision, SLIDE_START_ZONE, READ_STAGE } from './reading.js';
 import * as audio from './audio.js';
 import { newId, MAX_WRONG_TAPS } from './syncdoc.js';
 import { TV } from './tv.js';
+import { createRoundTimer, timingFields } from './timing.js';
+import { attachHelpHold, showHelped } from './help.js';
 
 const RESOLVE_DELAY = 2200;
 const log = (entry) => { if (globalThis.__fsLog) globalThis.__fsLog.push({ ...entry, t: Date.now() }); };
@@ -32,6 +34,12 @@ export function renderReading(app, s, plan, ctx) {
   let wrongs = 0;
   const wrongTaps = [];
   let resolved = false;
+  // Answer time: from when the pictures appear (after the stretched word and the fast version) to
+  // the right picture. replays: blends the parent started again (not the one after a wrong pick).
+  const seq0 = app.hiddenSeq;
+  let answerTimer = null;
+  let blends = 0;
+  let answer = null;
   let blendRun = 0; // a new blend cancels the lights of the one before
   const lightTimers = new Set(); // the lights of the current blend (a new blend or the answer clears them)
   const timer = (set) => (fn, ms) => { const id = setTimeout(() => { set.delete(id); if (ctx.alive()) fn(); }, ms); set.add(id); return id; };
@@ -112,8 +120,9 @@ export function renderReading(app, s, plan, ctx) {
     }, Math.max(0, durationMs) + 120);
   }
 
-  function blend() {
+  function blend({ auto = false } = {}) {
     if (!ctx.alive() || phase === 'blending' || resolved) return;
+    if (!auto) blends += 1;
     audio.unlock();
     const run = ++blendRun;
     clearLights();
@@ -166,6 +175,9 @@ export function renderReading(app, s, plan, ctx) {
     fast.hidden = true;
     choicesBox.hidden = false;
     promptEl.textContent = TV ? 'Which picture is the word? Press OK on the one you read.' : 'Which picture is the word? Tap the one you read.';
+    answerTimer = createRoundTimer(app.clock, () => app.hiddenSeq, { seq0 });
+    answerTimer.start();
+    s.timer = answerTimer;
     if (TV) choiceEls[0].focus({ preventScroll: true });
   }
 
@@ -173,19 +185,41 @@ export function renderReading(app, s, plan, ctx) {
     const el = h('button', {
       class: 'choice choice-word', type: 'button', 'data-word': ch.word, 'data-correct': ch.correct ? '1' : '0', 'aria-label': ch.word,
     }, h('span', { class: 'emoji', 'aria-hidden': 'true' }, ch.emoji));
+    attachHelpHold(el, {
+      now: () => app.clock.now(),
+      onHeld: (via, pressAt) => {
+        if (!ch.correct || !ctx.alive()) return false;
+        if (!resolved) { onPick(el, ch, { helped: true, at: pressAt }); return resolved; }
+        if (answer && !answer.helped && answer.pressAt >= pressAt) {
+          answer.helped = true;
+          app.progress = amendRound(app.progress, READ_STAGE, entry.id, answer.id, { helped: 1 });
+          app.save('progress');
+          showHelped(el);
+          return true;
+        }
+        return false;
+      },
+    });
     el.addEventListener('click', () => onPick(el, ch));
     return el;
   });
   choicesBox.append(...choiceEls);
   const correctEl = choiceEls.find((el) => el.dataset.correct === '1');
 
-  function onPick(el, ch) {
+  function onPick(el, ch, how = {}) {
     if (!ctx.alive() || phase !== 'check' && phase !== 'blending') return;
     if (resolved) return;
     if (ch.correct) {
       resolved = true;
       clearLights();
-      const extra = { id: newId(), t: Date.now(), ses: s.record.id };
+      const at = how.at ?? app.clock.now();
+      const t = answerTimer || createRoundTimer(app.clock, () => app.hiddenSeq, { seq0 });
+      const m = t.finish(at, { replays: Math.max(0, blends - 1) });
+      s.timer = null;
+      const extra = { id: newId(), t: Date.now(), ses: s.record.id, ...timingFields(m, how.helped) };
+      answer = { id: extra.id, pressAt: at, helped: !!how.helped };
+      if (how.helped) showHelped(el);
+      screen.dataset.rt = String(m.rt);
       if (wrongTaps.length) extra.wrong = wrongTaps;
       app.progress = recordRound(app.progress, READ_STAGE, entry.id, wrongs === 0, app.today(), extra);
       ctx.noteRound(wrongs === 0, extra.t, false);
@@ -204,7 +238,7 @@ export function renderReading(app, s, plan, ctx) {
     void el.offsetWidth; // restart the animation
     el.classList.add('wiggle');
     // As in the other stages: the target plays again (here the stretched word, with its lights).
-    setTimeout(() => ctx.alive() && !resolved && blend(), 250);
+    setTimeout(() => ctx.alive() && !resolved && blend({ auto: true }), 250);
     if (wrongs >= 2) correctEl.classList.add('glow');
   }
 
@@ -248,6 +282,11 @@ export function renderReading(app, s, plan, ctx) {
     blend();
   });
 
+  // Taps beside the pictures during the check count as "moves" (like D-pad moves on the TV).
+  screen.addEventListener('pointerdown', (e) => {
+    if (!s.timer || !(e.target instanceof Element) || e.target.closest('.choice, .road, .say-fast, .gate')) return;
+    s.timer.move();
+  });
   mount(screen);
   if (TV) road.focus({ preventScroll: true });
   go.classList.add('invite');
