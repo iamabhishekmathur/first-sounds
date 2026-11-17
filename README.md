@@ -25,14 +25,21 @@ Each device keeps everything in IndexedDB, so the app loads instantly and works 
 parent enters the family code (parent area, or the welcome screen of a new device: "Sync with your
 family code"), the server becomes the source of truth and IndexedDB is the local cache.
 
-- **When:** on start, on return to the foreground, when the browser comes back online, and after
-  every change. A new recording is uploaded as soon as it is saved, and progress pushes are
-  debounced by 2.5 s. On failure it retries with a backoff (5 s doubling to 5 minutes). Every
-  recording newer on the device than on the server is queued: one failed upload does not stop the
-  others, and requests give up after 30 s so a stalled connection cannot block later syncs.
+- **When:** the state is fetched on start, on return to the foreground, when the browser comes
+  back online and when the parent area opens (at most once a minute there). A new recording is
+  uploaded as soon as it is saved. Progress, sessions and settings are **not** pushed per round
+  (see "Write budget" below): only at the end of each lesson block and of the lesson, when the
+  page is hidden or unloads (a `fetch` with `keepalive`), when the parent area opens, when the
+  parent leaves it (settings changed there), and otherwise at most once every 5 minutes as a
+  safety net (not while a lesson is played: its blocks push about every 5 minutes). A push sends
+  only what the server has not seen (`deltaDoc`), so it is small. On failure it retries with a
+  backoff (5 s doubling to 5 minutes). Every recording newer on the device than on the server is
+  queued: one failed upload does not stop the others, and requests give up after 30 s so a
+  stalled connection cannot block later syncs.
 - **Merge rules** (`js/syncdoc.js`, used by both the app and the server): every round has a stable
   id (old rounds get a deterministic one), and progress is the union of rounds by id, oldest first,
-  with the last 30 per sound per stage kept (mastery looks at the last 6; the rest feeds the Tracker).
+  with at most 400 raw rounds per item (the daily roll-up keeps the last 30 per sound per stage and
+  12 per word, and folds older ones into aggregates: see "Daily aggregates" below).
   Readiness results are a union by id. Sessions are a union by id too; a session grows while it is
   played, so of two versions of one session the one with more rounds wins (the last 500 are kept). Settings and each
   recording are last-writer-wins by timestamp. "Reset progress" is a timestamp: every device drops
@@ -55,7 +62,7 @@ dashes.
 | Route | Purpose |
 | --- | --- |
 | `GET /api/state` | The family's doc: settings, progress, readiness, recording metadata |
-| `PUT /api/state` | Store a device's state, merged into the doc (checked and limited to known sound ids, 1 MB max). Answers with what it stored. Documents from before sessions or reading existed (no `sessions`, no `progress.s3`, no `blendOverride`, rounds without `ses`/`wrong`) are accepted as they are |
+| `PUT /api/state` | Store a device's state, merged into the doc (checked and limited to known sound ids, 1 MB max). Answers with what it stored. Documents from before sessions or reading existed (no `sessions`, no `progress.s3`, no `blendOverride`, rounds without `ses`/`wrong`) and documents from before lessons (settings with `roundsPerSession`, rounds without answer times, sessions without blocks, no aggregates) are accepted as they are. A push normally holds only what is new (`deltaDoc`) |
 | `GET/PUT/DELETE /api/recording?id=<sound id or word id>[&v=<version>]` | One recording (audio only, 2 MB max; an older upload never replaces a newer one). Word ids are `w:<word>` for the words of `data/reading.json`. `v` is the `version` that `GET /api/state` gives |
 | `DELETE /api/state` with `x-confirm: erase-everything` | Delete all recordings and state (not used by the app) |
 
@@ -74,14 +81,41 @@ cannot conflict and nothing is ever read stale.
 - The earlier layout (`state/family.json` and `recordings/<sound>/<updatedAt>-<hex>`) is migrated by
   the first request that sees it: copied into the new layout, then the copied originals deleted.
 
-Sessions, wrong taps, reading rounds and the ready-to-blend switch add no Blob operations: they
-travel inside the same debounced progress push (`PUT /api/state`) as the rounds they belong to.
-Only a newly recorded word adds a put (its recording), like a sound.
+Sessions, wrong taps, answer times, reading rounds, aggregates and the ready-to-blend switch add
+no Blob operations: they travel inside the same state push (`PUT /api/state`) as the rounds they
+belong to. Only a newly recorded word adds a put (its recording), like a sound.
 
-Operations are kept few because the Hobby plan includes 2,000 Blob "advanced" operations (puts and
-lists) a month, and the store stops working for the rest of the period beyond that: each PUT is one
-put, only `GET /api/state` lists, recordings are read by name (cached reads are free), deletes are
-free. The app fetches the state at most once a minute while pushing progress during play.
+### Write budget
+
+The Hobby (free) plan includes 2,000 Blob "advanced" operations (puts and lists) a month, and the
+store stops working for 30 days beyond that. Each `PUT /api/state` is one put, only
+`GET /api/state` lists (and, above 20 state blobs, writes one compaction snapshot), recordings are
+read by name (cached reads are free) and deletes are free.
+
+- **One 30-minute lesson** (6 blocks): one push per block, the last at the end of the lesson, and
+  no list at all, because pushes reuse the last fetched doc (the server merges every push). The
+  browser test `write budget` plays a whole 30-minute lesson against the fake API with lesson time
+  accelerated and measures **6 puts and 0 lists** (asserting at most 10 and 3).
+- **Expected month, one 30-minute lesson a day on the TV:** about 6 puts for the lesson, 1 list
+  (and sometimes 1 put) when the app starts or comes back to the foreground, a compaction put
+  every third day or so, and a list when the parent opens the parent area: about **9 a day, so
+  roughly 250 to 350 a month**, including a daily look at the Tracker on the iPad. Recordings add
+  one put each, once (about 43 sounds and up to 235 words in all, plus re-recordings).
+- **Hard daily caps per device** (`js/budget.js`, counted in `localStorage` by local date): at most
+  **12 state pushes**, **10 state fetches** and **60 recording uploads** a day. Over a cap, changes
+  stay on the device and go out with the first push of the next day (a recording shows "saved on
+  this device; will upload tomorrow" in the studio, and the sync status says the limit is
+  reached). The parent's **Sync now** may go past the caps at most **3 times a day**. The sync card
+  shows "Server saves today: N of 12".
+- **Worst case with 2 devices at these caps:** per device per day 12 pushes + 10 fetches + 3 "Sync
+  now" (a fetch and a push each, so 6) + 60 recordings = 88, plus at most about 2 compaction puts
+  for the family: **about 178 a day, 5,500 a month**. Without recordings it is 2 x 28 + 2 = 58 a
+  day, **about 1,800 a month**, just under the 2,000. So the state caps alone keep the family on
+  the free plan; the recording cap does not if it is reached every day (60 a day on 2 devices is
+  3,720 a month), which only happens while recording sound after sound: in practice the whole
+  studio is about 280 uploads once. A lower recording cap (for example 20) would make the worst
+  case about 3,000 a month, still over: lowering it further would slow down a first recording
+  session, so the 60 stands as asked.
 
 Every Blob call has a 6 s timeout and at most one retry, and a request answers 503 after 9 s, so a
 slow store makes devices retry instead of waiting.
@@ -200,11 +234,12 @@ Blending sounds into words, with the parent's own stretched recordings ("mmmaaat
   its picture.
 - **TV:** focus starts on the road; OK plays the blend, focus moves to "say it fast", then to the
   pictures. Back does nothing during the round.
-- **Mastery and scheduling:** per word, the sound rule on picture-check rounds. Once unlocked, every
-  third round of a session is a reading round (3 of 10), at most 2 new words per session, mostly
-  learning words with about a quarter review; when only new words are left and the 2 are used, a
-  sound round is played instead.
-- **Stored:** `progress.s3` keyed by word id `w:<word>` (the last 12 rounds per word), in sessions
+- **Mastery and scheduling:** per word, the sound rule on picture-check rounds (with the reading
+  quick-answer threshold). Once unlocked and with at least 2 words ready, lessons have Read it
+  blocks (and reading turns in mixed blocks), with about 1 new word per 5 lesson minutes, mostly
+  learning words with about a quarter review; when only new words are left and the lesson's share
+  is used, a sound round is played instead.
+- **Stored:** `progress.s3` keyed by word id `w:<word>` (the last 12 rounds per word raw, older ones in the daily aggregates), in sessions
   (`stages` may include 3, `practised` counts practised rounds) with wrong taps (`{ w: word }`).
   The parent's switch is `blendOverride: { on, at }` (kv key `blend`, last change wins; a progress
   reset keeps it). The server keeps reading rounds for any well-formed word id (at most 1000 words),
@@ -228,10 +263,21 @@ Parent area > Tracker shows how practice is going. Every figure comes from pure 
 `js/tracker.js` (unit tested); `js/tracker-view.js` only renders them, with small inline SVG charts
 (text labels, hover titles, and a "show the numbers" table, so nothing is colour-only).
 
-- **Summary:** days practised in the last 7 and 30 days, sessions and minutes, right-first-time in the
-  last 7 days against the 7 before, sounds solid per stage (out of the game targets), readiness check.
+- **Answer speed (first, because it is the main signal):** when an adult holds the remote and only
+  presses the right answer, accuracy is nearly always 100%, so the screen says so and leads with
+  answer times: the typical (median) answer time per stage over the last 7 days against the 7
+  before, a chart of the daily median per stage for 30 days ("lower is better"), and "answer time
+  through the lesson": the median per 5-minute block of the lessons of the last 14 days (answers
+  slowing towards the end suggest attention drops). Interrupted rounds are left out.
+- **Answer time per sound and word:** the median of the last 6 usable rounds, its trend against the
+  6 before (15% either way), replays per round and the share marked "helped". Slowest first.
+- **Summary:** days practised in the last 7 and 30 days, lessons and minutes, right-first-time in the
+  last 7 days against the 7 before, sounds solid per stage (out of the game targets), readiness
+  check, and lessons stopped early in the last 14 days (abandoned or "tired", out of the lessons
+  that count: "interrupted" ones do not).
 - **Over time** (30 days): rounds per day, right-first-time per day, solid sounds per stage.
-- **Recent sessions:** date, time of day, length, stage(s), rounds, right first time.
+- **Recent lessons:** date, time, minutes played of planned, completion (a small bar, the
+  percentage and how it ended), its blocks, rounds, right first time.
 - **Sounds:** one row per sound with group, mode, status and last-6 score per stage, days practised,
   last practised and a trend (the last 8 rounds of the stage being worked on; up/down compares the
   last 4 with the 4 before). Ordered "needs attention first" (learning sounds with the lowest recent
@@ -242,8 +288,11 @@ Parent area > Tracker shows how practice is going. Every figure comes from pure 
 
 What is recorded for it (from this version on; older data simply has none and still counts):
 
-- `kv.sessions`: `[{ id, d, start, end, stages: [1|2], rounds, correct }]`, one per tap on Play,
-  saved from its first round on and updated after every round.
+- `kv.sessions`: `[{ id, d, start, end, stages: [1|2|3], rounds, correct, minutes, actual, frac, ended, reason?, blocks: [{ i, stage, start, end, rounds, h }] }]`,
+  one per lesson, saved from its first round on and updated after every round (the lesson fields
+  since lessons; older sessions have none).
+- Each round gains `rt`, and when any, `replays`, `moves`, `helped`, `interrupted` (since answer
+  times; older rounds have none and count by the old rule).
 - Each round gains `ses` (its session id) and, if any, `wrong: [{ w: word } | { g: grapheme }, s?]`
   where `s` is the sound the tapped picture or letter stands for in that round.
 
@@ -296,9 +345,23 @@ status of its oldest kept rounds. A brand-new install shows an explanation inste
   `speechSynthesis`, and the iPad unchanged outside TV mode. `tests/unit/tv.test.mjs`: the mode switch
   and the arrow-key targeting. `tests/browser/tv-screenshots.test.mjs` writes `screenshots/tv-*.png`.
 
+- `tests/unit/answers.test.mjs` (answer-time capture, good rounds and mastery with thresholds and
+  old rounds, the helped marker, the scheduler scaling), `lesson.test.mjs` (block planning for 5, 15
+  and 30 minutes with and without Read it, breaks, the effective lesson length, abandonment),
+  `speed.test.mjs` (every new Tracker figure), `rollup.test.mjs` (roll-up, two devices rolling up at
+  once, old docs, the new doc fields, a simulated year) and `budget.test.mjs` (the daily caps and the
+  next day, with a fake clock and a fake server).
+- `tests/browser/lessons.test.mjs`: `rt` with a fake clock (touch and TV, hidden time, the parent
+  area, the readiness check), hold OK and long press for "helped", blocks and wiggle breaks (touch
+  and TV), the progress bar, ending early, abandonment and the effective length, the Tracker's speed
+  views, migration of old local and server docs, the daily cap, and the write budget of a 30-minute
+  lesson. `lesson-screenshots.test.mjs` writes screenshots 41 to 48 and `tv-21` to `tv-28`.
+
 Test hooks are URL parameters: `?data=<path>` (data file), `?reading=<path>` (reading words file), `?today=YYYY-MM-DD` (date used for
 mastery and readiness), `?seed=<n>` (repeatable randomness), `?db=<name>` (IndexedDB name),
-`?syncRetry=<ms>` and `?syncDebounce=<ms>` (sync timing), and `?tv=1` / `?tv=0` (TV mode on, remembered / off).
+`?syncRetry=<ms>` and `?syncEvery=<ms>` (sync timing; `?syncDebounce` is read the same way),
+`?minuteMs=<ms>` (how long a lesson minute lasts), `?breakMs=<ms>`, `?blockRounds=<n>` (each block is
+n rounds), `?idleMs=<ms>` and `?awayMs=<ms>` (abandonment), and `?tv=1` / `?tv=0` (TV mode on, remembered / off).
 
 ## Code layout
 
@@ -313,7 +376,11 @@ mastery and readiness), `?seed=<n>` (repeatable randomness), `?db=<name>` (Index
 | `api/` | Vercel functions for sync (`_lib/` holds shared code, not routes) |
 | `js/audio.js` | Recording (MediaRecorder), silence trimming, playback (Web Audio), tones, word speech |
 | `js/logic.js` | Pure position modes, mastery, unlocking, target choice and distractor rules (no DOM) |
-| `js/game.js` | Child screens: home, Hear it, See it, readiness, all done; mixes reading rounds into sessions |
+| `js/game.js` | Child screens: home, lessons (blocks, wiggle breaks, the progress bar), Hear it, See it, readiness, all done |
+| `js/lesson.js` | Pure lesson rules: blocks, breaks, the effective lesson length, abandonment figures |
+| `js/timing.js`, `js/help.js` | Answer times on an active clock; the "answered with help" hold |
+| `js/rollup.js` | Daily aggregates of older rounds and lessons, and their merge rules |
+| `js/budget.js` | The daily caps on server operations per device |
 | `js/parent.js` | Welcome, parent menu, recording studio, progress, settings and backup |
 | `js/tracker.js`, `js/tracker-view.js` | The Tracker: pure figures, and the screen that renders them |
 | `js/ui.js`, `js/app.js` | DOM helpers and parent gate; boot, shared state, navigation |
@@ -344,15 +411,78 @@ letter-to-picture rounds. The studio, Progress and Tracker show each sound's mod
 target. Mastery, unlocking and scheduling stay per sound per stage. If the file fails validation the app shows the errors to the parent and does
 not start. Warnings are listed under the parent menu.
 
+## Lessons and answer times
+
+- **Lesson length:** Settings > Lessons: 5, 10, 15, 20 or 30 minutes (default 15). A family that
+  never changed its settings (`settingsAt` 0) gets 15. An older "rounds per session" that the
+  parent did change becomes a length by intent rather than by a strict 6 rounds a minute (which
+  would turn every old value, 4 to 20 rounds, into 5 minutes): 4-6 rounds: 5 min, 7-9: 10,
+  10-12: 15, 13-16: 20, 17-20: 30 (`minutesFromRounds` in `js/syncdoc.js`).
+- **Blocks** (`js/lesson.js`): a lesson is blocks of about 5 minutes of play (5 min: 1 block, 15: 3,
+  30: 6), each ending at a round boundary, timed on an active clock that stops while the page is
+  hidden or the parent area is open. Blocks rotate: stages with new or learning material first, then
+  stages that are all solid, then a mixed review; consecutive blocks always differ when there is
+  more than one activity. A stage with fewer than 2 targets has no blocks. A 5-minute lesson with
+  several stages is one mixed block. The rotation is worked out again at each block, so a stage that
+  opens during a lesson joins in. The readiness check is a bonus inside a block once half the lesson
+  is played, at most once a day.
+- **Wiggle break** between blocks (not after the last): about 45 s, a big picture, a calm countdown
+  ring, and one line for the parent with one of 16 movement games ("Hop like a frog 3 times",
+  "Hiss like a snake: sss" plays the parent's s, ...). OK or a tap carries on; it moves on by itself
+  at the end. No animation under reduced motion. Breaks come on top of the lesson length.
+- **Progress:** a calm bar across the top of the child screens with a small mark between blocks
+  (the dots are gone), on the TV and on touch.
+- **The parent area during a lesson** pauses it (the round waits, its time is not counted). The
+  parent menu then shows "A lesson is in progress" with **Back to the lesson** and **End lesson
+  now**, which asks why with two big buttons: "Tired / lost interest" (counts as abandoned for the
+  lesson length) or "Interrupted" (does not count). Everything played is kept and the child sees
+  "all done" (its 3-second delay is unchanged). Back on the TV from the parent menu goes back into
+  the lesson; during a lesson or a break Back does nothing.
+- **How a lesson ended** (on its session): `ended` = `completed`, `early` (with `reason`) or
+  `abandoned`: the page was hidden or closed and not back within 10 minutes, or there was no input
+  for 5 minutes (recorded at the last answer, and the child screen goes quietly home). A page
+  closed mid-lesson is found on the next start (the device remembers its open lesson). Each lesson
+  also has its planned `minutes`, the `actual` minutes played and `frac`, the share completed.
+- **Effective lesson length** (`adaptLength`, unit tested): the parent's choice is the ceiling.
+  One step shorter (30, 20, 15, 10, 5) when 2 of the last 3 counted lessons stopped short
+  (abandoned, "tired", or under 80% of the planned time); one step back up when the last 3
+  lessons at the current length, on 3 different days (the latest of each day), were all completed;
+  never below 5 or above the choice. After a change only later lessons count. Settings shows
+  "Lesson length: 15 min (you chose 20; shortened because 2 of the last 3 lessons stopped early)"
+  with "Go back to 20 minutes", which resets the history; choosing a new length resets it too. It
+  syncs as `lessonAdapt` (last change wins).
+- **Answer time (`rt`)** for every round, readiness check included, on touch and on the TV
+  (`js/timing.js`): from when the child can first answer to the right answer. Hear it and See it:
+  from the end of the first play of the target sound (in letter-to-picture rounds, the first time
+  the parent plays the letter; a press before that counts from when the round appeared). Read it:
+  from when the two pictures appear, which is after the stretched word and the fast version (the
+  child cannot answer earlier). Readiness: from when the question is shown. Also recorded:
+  `replays` (the target played again by the parent), `moves` (D-pad moves, or taps beside the
+  answers) and wrong taps as before. Hidden and parent-area time is left out; a round hidden part
+  way, or slower than 60 s, is `interrupted` and left out of speed figures.
+- **"Answered with help":** holding OK (remote or keyboard), or pressing and holding the answer, for
+  about a second marks the round `helped` and shows a small hand for a moment. A normal press does
+  what it always did (on the TV OK answers on the way down; holding on then marks it). The gate is
+  only on the gear, and a remote's repeated keydowns are ignored. The parent menu and Settings
+  explain it in one line.
+
 ## How the rules are applied
 
-- **Solid** means at least 5 of the last 6 rounds were right first time, across at least 2
-  calendar days. A sound with fewer than 6 rounds is still "learning".
+- **Solid** means at least 5 good rounds among the last 6 (practised reading rounds do not count),
+  across at least 2 calendar days. A **good** round is right first time (no wrong taps), not
+  helped, not interrupted, and answered within the quick-answer threshold: Settings > "Quick answer
+  within", Auto, 3, 5, 8 or 12 s, separately for sounds (Auto is 5 s for now) and reading (Auto is
+  8 s for now). Rounds from before answer times (no `rt`) count by the old rule, right first time,
+  so no status drops. Auto has a hook for an adaptive threshold later (`autoQuickMs` in
+  `js/logic.js`). The same rule drives word mastery, unlocking, the number of choices, the
+  Learning path and the Tracker. Readiness passing is unchanged. A sound with fewer than 6 rounds
+  is still "learning".
 - **Unlocking**: group 1 is always open. A later group opens once every target sound in the group
   before it is recorded and solid in Hear it. A sound reaches See it once it is solid in Hear it.
-- **Target choice**: about a quarter of rounds review solid sounds. A new sound is introduced only
-  when no more than 3 are learning, and no more than 2 per session (per stage) so that the first
-  session is not four new sounds in six rounds.
+- **Target choice**: about a quarter of rounds review solid sounds, spread across the solid ones
+  (the least recently played in the lesson first), and never the same target twice in a row. A new
+  sound is introduced only when no more than 3 + 1 per 10 lesson minutes (at most 6) are learning,
+  and about 1 per 5 lesson minutes per stage at most. Mixed review blocks bring nothing new.
 - **Choices**: 2, or 3 once a sound is going well (solid, or 3 of its last 4 right first time).
   The right picture has the target in the sound's mode position. A distractor never contains the
   target (or a sound shown with the same letters) anywhere, has a different sound in the tested
@@ -361,10 +491,37 @@ not start. Warnings are listed under the parent menu.
 - **After a data change**: a group the child has already played in stays open, and a child who has
   played keeps playing, even if the change made new targets of earlier (not yet recorded or solid)
   sounds, as position modes did for the th sounds, ng and the long vowels.
-- **Readiness**: a bonus round half way through a session, at most once a day, after group 1 is
-  solid in See it. It does not count toward the session's rounds.
-- **Session length**: 10 rounds by default, 4 to 20 in Settings. A family that never changed the
-  setting (`settingsAt` 0) gets the default, even if its devices stored the earlier default of 6.
+- **Readiness**: a bonus round half way through a lesson, at most once a day, after group 1 is
+  solid in See it. It does not count toward a block's rounds.
+
+## Daily aggregates
+
+Years of raw rounds would make the state document large (1 MB cap, and every `GET` merges
+everything), so older detail is rolled up on the device (`js/rollup.js`) before it is pushed:
+
+- **Raw detail kept:** the last 30 rounds per sound per stage and 12 per word (mastery uses the
+  last 6, the Tracker the rest), plus any round younger than 3 days; lessons of the last 30 days.
+- **Daily aggregates** (`agg`): per day, stage and sound or word: rounds, good rounds, replays,
+  helped, wrong taps, and a histogram of answer times in 15 bins (1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10,
+  12, 15, 20, 30, 60 s). Histograms add up across days, so a median over any period is taken from
+  the summed bins, interpolated inside the bin (within about 15%); medians of raw rounds are exact.
+  Lessons older than 30 days go into `lessonDays` (lessons, rounds, minutes planned and played,
+  and how they ended). After 30 days the per-item daily buckets fold into per-item `months` and
+  per-day stage totals (`days`), so the size stops growing with every item and day.
+- **Never counting a round twice:** a round is either raw or aggregated. Each item has a watermark
+  (`rolledTo`): rounds at or before it are in the aggregates and are dropped from the raw lists by
+  every merge. A device rolls an item's rounds oldest first and only while they are already in the
+  shared (server) doc, so two devices roll the same rounds in the same order and one's roll-up is a
+  prefix of the other's. Merging takes the larger watermark and, per key, the bucket with more
+  rounds, never a sum: concurrent roll-ups, or the same roll-up pushed twice, cannot double count.
+  The 3-day minimum age keeps a late push from a device that was offline for a day or two out of
+  the way; a round arriving later than that under a watermark would be kept for mastery but
+  missing from old charts (an undercount, never a double count). Lessons work the same way by start
+  time (`sessionsTo`), and folding by day (`foldedTo`).
+- **Measured:** a simulated year of 30-minute daily lessons (180 rounds a day, all 43 sounds in
+  both stages and about 120 words) comes to about **537 KB**: 403 KB of raw rounds (the 30-per-sound
+  window), 22 KB of raw lessons and 111 KB of aggregates, which grow by about 15 KB a quarter.
+  Every one of the 65,700 rounds is in exactly one place.
 
 ## Known limitations
 
