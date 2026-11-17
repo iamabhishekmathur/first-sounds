@@ -3,9 +3,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   mergeDocs, emptyDoc, withIds, sanitiseCore, coreOf, canon, normaliseCode, newId,
-  cleanSettings, ROUNDS_DEFAULT, wordId, isWordId, knownIds, MAX_WORDS,
+  cleanSettings, LESSON_DEFAULT, minutesFromRounds, wordId, isWordId, knownIds, MAX_WORDS,
 } from '../../js/syncdoc.js';
-import { HISTORY_KEEP } from '../../js/logic.js';
+import { RAW_CAP } from '../../js/logic.js';
+
+/** Settings in the current shape. */
+const S = (speakWords, lessonMinutes = 15, quickSounds = 'auto', quickReading = 'auto') => ({ speakWords, lessonMinutes, quickSounds, quickReading });
 
 const r = (id, t, c = 1, d = '2026-11-10') => ({ c, d, id, t });
 const doc = (over) => ({ ...emptyDoc(), ...over });
@@ -21,8 +24,8 @@ test('rounds: union by id, oldest first, duplicates kept once', () => {
 });
 
 test('merge is commutative, associative and idempotent', () => {
-  const a = doc({ progress: { s1: { m: [r('a1', 1), r('a2', 7)] }, s2: {} }, readiness: [{ id: 'ra', at: 3, d: '2026-11-09', correct: true }], settings: { speakWords: false, roundsPerSession: 5 }, settingsAt: 10 });
-  const b = doc({ progress: { s1: { m: [r('b1', 2)] }, s2: { t: [r('b2', 4)] } }, readiness: [{ id: 'rb', at: 1 }], settings: { speakWords: true, roundsPerSession: 8 }, settingsAt: 10 });
+  const a = doc({ progress: { s1: { m: [r('a1', 1), r('a2', 7)] }, s2: {} }, readiness: [{ id: 'ra', at: 3, d: '2026-11-09', correct: true }], settings: S(false, 5), settingsAt: 10 });
+  const b = doc({ progress: { s1: { m: [r('b1', 2)] }, s2: { t: [r('b2', 4)] } }, readiness: [{ id: 'rb', at: 1 }], settings: S(true, 10), settingsAt: 10 });
   const c = doc({ progress: { s1: { m: [r('c1', 5)] }, s2: {} }, resetAt: 0, recordings: { m: { updatedAt: 9, mime: 'audio/wav' } } });
   assert.equal(canon(mergeDocs(a, b)), canon(mergeDocs(b, a)));
   assert.equal(canon(mergeDocs(mergeDocs(a, b), c)), canon(mergeDocs(a, mergeDocs(b, c))));
@@ -40,14 +43,14 @@ test('two devices playing offline: every round from both survives', () => {
   assert.deepEqual(m.progress.s1.s, [r('b2', 260, 0)]);
 });
 
-test('history stays bounded at HISTORY_KEEP, keeping the newest rounds', () => {
-  const N = HISTORY_KEEP;
+test('history stays bounded at RAW_CAP (the roll-up keeps the last 30), keeping the newest rounds', () => {
+  const N = RAW_CAP;
   const a = doc({ progress: { s1: { m: Array.from({ length: N }, (_, i) => r(`a${i}`, i * 2)) }, s2: {} } });
   const b = doc({ progress: { s1: { m: Array.from({ length: N }, (_, i) => r(`b${i}`, i * 2 + 1)) }, s2: {} } });
   const m = mergeDocs(a, b).progress.s1.m;
-  assert.equal(m.length, HISTORY_KEEP);
+  assert.equal(m.length, RAW_CAP);
   assert.equal(m.at(-1).id, `b${N - 1}`);
-  assert.equal(m[0].t, 2 * N - HISTORY_KEEP);
+  assert.equal(m[0].t, 2 * N - RAW_CAP);
 });
 
 test('readiness: union by id, sorted by time', () => {
@@ -67,8 +70,8 @@ test('a reset drops only what was played before it, on every device', () => {
 });
 
 test('settings: last writer wins; missing settings never win', () => {
-  const a = doc({ settings: { speakWords: false, roundsPerSession: 4 }, settingsAt: 200 });
-  const b = doc({ settings: { speakWords: true, roundsPerSession: 9 }, settingsAt: 100 });
+  const a = doc({ settings: S(false, 5, 3), settingsAt: 200 });
+  const b = doc({ settings: S(true, 20, 'auto', 12), settingsAt: 100 });
   assert.deepEqual(mergeDocs(a, b).settings, a.settings);
   assert.deepEqual(mergeDocs(b, a).settings, a.settings);
   assert.equal(mergeDocs(b, a).settingsAt, 200);
@@ -111,7 +114,7 @@ test('sanitiseCore keeps valid entries for known sounds only', () => {
     readiness: [{ id: 'q', at: 1, d: '2026-11-10', correct: true, html: '<b>' }, { at: 2 }],
     recordings: { m: { path: 'x' } },
   }, valid);
-  assert.deepEqual(out.settings, { speakWords: false, roundsPerSession: 20 }, 'clamped to the new maximum');
+  assert.deepEqual(out.settings, S(false, 30), 'an old rounds setting becomes a lesson length');
   assert.deepEqual(out.progress, { s1: { m: [r('a', 1)] }, s2: {}, s3: {} });
   assert.deepEqual(out.readiness, [{ id: 'q', at: 1, d: '2026-11-10', correct: true }]);
   assert.equal('recordings' in out, false);
@@ -120,8 +123,8 @@ test('sanitiseCore keeps valid entries for known sounds only', () => {
 test('a client and the server converge after one push (no endless re-pushing)', () => {
   const valid = new Set(['m', 's']);
   const old = withIds({ s1: { m: [{ c: 1, d: '2026-11-08' }] }, s2: {} }, [{ d: '2026-11-01', correct: true }]);
-  const local = doc({ settings: { speakWords: true, roundsPerSession: 6 }, settingsAt: 0, progress: { s1: { ...old.progress.s1, s: [r(newId(), 7)] }, s2: {} }, readiness: old.readiness });
-  const server = doc({ progress: { s1: { m: [r('srv', 9)] }, s2: {} }, settings: { speakWords: false, roundsPerSession: 7 }, settingsAt: 3 });
+  const local = doc({ settings: S(true), settingsAt: 0, progress: { s1: { ...old.progress.s1, s: [r(newId(), 7)] }, s2: {} }, readiness: old.readiness });
+  const server = doc({ progress: { s1: { m: [r('srv', 9)] }, s2: {} }, settings: S(false, 20), settingsAt: 3 });
   const merged = mergeDocs(local, server);
   const stored = mergeDocs(server, { ...sanitiseCore(coreOf(merged), valid), recordings: {} });
   assert.equal(canon(coreOf(mergeDocs(merged, stored))), canon(coreOf(stored)));
@@ -206,7 +209,7 @@ test('sanitiseCore keeps sessions and wrong taps, and drops malformed ones', () 
 test('with sessions and wrong taps, a client and the server still converge after one push', () => {
   const valid = new Set(['m', 'n']);
   const local = doc({
-    settings: { speakWords: true, roundsPerSession: 6 }, settingsAt: 1,
+    settings: S(true, 5), settingsAt: 1,
     progress: { s1: { m: [{ ...r('a', 1, 0), ses: 'S', wrong: [{ w: 'nose', s: 'n' }, { w: 'shoe' }] }, { ...r('b', 2), ses: 'S' }] }, s2: { n: [{ ...r('c', 3, 0), ses: 'S', wrong: [{ g: 'm', s: 'm' }] }] } },
     sessions: [{ id: 'S', d: '2026-11-10', start: 0, end: 3, stages: [1, 2], rounds: 3, correct: 1 }],
   });
@@ -222,24 +225,30 @@ test('with sessions and wrong taps, a client and the server still converge after
 
 /* ---------- longer sessions and reading (stage 3) ---------- */
 
-test('rounds per session: default 10, range 4 to 20; never changed (settingsAt 0) gets the default', () => {
-  assert.equal(ROUNDS_DEFAULT, 10);
-  assert.deepEqual(cleanSettings(null, 0), { speakWords: true, roundsPerSession: 10 });
-  assert.deepEqual(cleanSettings({ speakWords: false, roundsPerSession: 6 }, 0), { speakWords: false, roundsPerSession: 10 }, 'the old default, never changed');
-  assert.deepEqual(cleanSettings({ roundsPerSession: 6 }, 123), { speakWords: true, roundsPerSession: 6 }, 'chosen by the parent');
-  assert.equal(cleanSettings({ roundsPerSession: 3 }, 1).roundsPerSession, 4);
-  assert.equal(cleanSettings({ roundsPerSession: 25 }, 1).roundsPerSession, 20);
-  assert.equal(cleanSettings({ roundsPerSession: 17 }, 1).roundsPerSession, 17);
-  assert.equal(cleanSettings({ roundsPerSession: 'x' }, 1).roundsPerSession, 10);
-  // A server doc from the old version (6 rounds, never changed) and a new device: 10.
+test('lesson length: default 15; never changed (settingsAt 0) gets the default; old rounds settings map to a length', () => {
+  assert.equal(LESSON_DEFAULT, 15);
+  assert.deepEqual(cleanSettings(null, 0), S(true));
+  assert.deepEqual(cleanSettings({ speakWords: false, roundsPerSession: 6 }, 0), S(false), 'never changed: the new default');
+  assert.deepEqual(cleanSettings({ speakWords: false, roundsPerSession: 10 }, 0), S(false));
+  // An explicitly changed rounds setting (settingsAt > 0) maps to the nearest sensible length.
+  for (const [rounds, minutes] of [[4, 5], [6, 5], [7, 10], [9, 10], [10, 15], [12, 15], [13, 20], [16, 20], [17, 30], [20, 30]]) {
+    assert.equal(minutesFromRounds(rounds), minutes, `${rounds} rounds`);
+    assert.equal(cleanSettings({ roundsPerSession: rounds }, 123).lessonMinutes, minutes);
+  }
+  assert.equal(cleanSettings({ roundsPerSession: 'x' }, 1).lessonMinutes, 15);
+  // Lengths and quick-answer thresholds: only the offered values.
+  assert.deepEqual(cleanSettings({ lessonMinutes: 30, quickSounds: 3, quickReading: '12' }, 5), S(true, 30, 3, 12));
+  assert.deepEqual(cleanSettings({ lessonMinutes: 25, quickSounds: 4, quickReading: 'fast' }, 5), S(true, 15));
+  assert.equal(cleanSettings({ lessonMinutes: 20, roundsPerSession: 4 }, 5).lessonMinutes, 20, 'a stored length wins over old rounds');
+  // A server doc from the old version (never changed) and a new device: the new default.
   const oldServer = doc({ settings: { speakWords: true, roundsPerSession: 6 }, settingsAt: 0 });
-  const newDevice = doc({ settings: { speakWords: true, roundsPerSession: 10 }, settingsAt: 0 });
-  assert.equal(mergeDocs(oldServer, newDevice).settings.roundsPerSession, 10);
-  assert.equal(mergeDocs(newDevice, oldServer).settings.roundsPerSession, 10);
-  assert.equal(sanitiseCore(oldServer, new Set()).settings.roundsPerSession, 10);
-  // A family that chose 6 keeps 6; a choice of 15 survives the server.
-  assert.equal(mergeDocs(doc({ settings: { speakWords: true, roundsPerSession: 6 }, settingsAt: 50 }), newDevice).settings.roundsPerSession, 6);
-  assert.equal(sanitiseCore(doc({ settings: { roundsPerSession: 15 }, settingsAt: 9 }), new Set()).settings.roundsPerSession, 15);
+  const newDevice = doc({ settings: S(true), settingsAt: 0 });
+  assert.deepEqual(mergeDocs(oldServer, newDevice).settings, S(true));
+  assert.deepEqual(mergeDocs(newDevice, oldServer).settings, S(true));
+  assert.deepEqual(sanitiseCore(oldServer, new Set()).settings, S(true));
+  // A family that chose 6 rounds (newer than the device) gets 5 minutes; a choice of 20 survives the server.
+  assert.equal(mergeDocs(doc({ settings: { speakWords: true, roundsPerSession: 6 }, settingsAt: 50 }), newDevice).settings.lessonMinutes, 5);
+  assert.equal(sanitiseCore(doc({ settings: { lessonMinutes: 20 }, settingsAt: 9 }), new Set()).settings.lessonMinutes, 20);
 });
 
 test('word ids: their own namespace, from reading.json, never colliding with sound ids', () => {
@@ -254,7 +263,7 @@ test('word ids: their own namespace, from reading.json, never colliding with sou
 
 const wr = (id, t, c = 1, extra = {}) => ({ c, d: '2026-11-10', id, t, ...extra });
 
-test('reading rounds (s3): union by id like sounds, last 12 per word, practised flag kept', () => {
+test('reading rounds (s3): union by id like sounds, practised flag kept', () => {
   const a = doc({ progress: { s1: {}, s2: {}, s3: { 'w:mat': [wr('a1', 1, 0, { p: 1 }), wr('x', 3)] } } });
   const b = doc({ progress: { s1: {}, s2: {}, s3: { 'w:mat': [wr('b1', 2), wr('x', 3)], 'w:sun': [wr('b2', 5, 0, { ses: 'S', wrong: [{ w: 'nut' }] })] } } });
   const m = mergeDocs(a, b);
@@ -262,7 +271,7 @@ test('reading rounds (s3): union by id like sounds, last 12 per word, practised 
   assert.equal(m.progress.s3['w:mat'][0].p, 1);
   assert.equal(canon(mergeDocs(a, b)), canon(mergeDocs(b, a)));
   const many = doc({ progress: { s3: { 'w:mat': Array.from({ length: 40 }, (_, i) => wr(`r${i}`, i)) } } });
-  assert.equal(mergeDocs(many, emptyDoc()).progress.s3['w:mat'].length, 12);
+  assert.equal(mergeDocs(many, emptyDoc()).progress.s3['w:mat'].length, 40, 'kept until the roll-up');
   // A reset drops reading rounds too.
   assert.deepEqual(mergeDocs(a, doc({ resetAt: 10 })).progress.s3, {});
 });
@@ -310,7 +319,7 @@ test('old documents (before reading) stay valid and merge without loss', () => {
   const valid = new Set(['m']);
   const clean = sanitiseCore(old, valid);
   assert.deepEqual(clean.progress, { s1: old.progress.s1, s2: old.progress.s2, s3: {} });
-  assert.deepEqual(clean.settings, old.settings);
+  assert.deepEqual(clean.settings, S(false, 10), 'old rounds (8) become 10 minutes');
   assert.equal(clean.blendOverride, null);
   assert.deepEqual(clean.sessions, old.sessions);
   const merged = mergeDocs(old, doc({ progress: { s1: {}, s2: {}, s3: { 'w:mat': [wr('n1', 5)] } }, blendOverride: { on: true, at: 3 } }));
@@ -318,7 +327,7 @@ test('old documents (before reading) stay valid and merge without loss', () => {
   assert.deepEqual(merged.progress.s2, old.progress.s2);
   assert.deepEqual(ids(merged.progress.s3['w:mat']), ['n1']);
   assert.deepEqual(merged.readiness, old.readiness);
-  assert.deepEqual(merged.settings, old.settings);
+  assert.deepEqual(merged.settings, S(false, 10));
   // Converges: the core of a merged doc, sanitised again, is unchanged (no endless re-pushing).
   const core = coreOf(merged);
   assert.equal(canon(sanitiseCore(core, new Set(['m', 'w:mat']))), canon(core));

@@ -71,7 +71,7 @@ test('ready by the check or turned on by you; then words to record, then words t
   assert.equal(p.next, 'Next: get a solid in See it, so the first words (like am) can be read.');
   // Words recorded: play together.
   p = learningPath({ data, reading, progress, recorded: new Set(['w:man', 'w:sun', 'w:nut', 'w:net', 'w:mat']), readiness: three });
-  assert.equal(p.next, 'Next: play together: every third round is now a reading round.');
+  assert.equal(p.next, 'Next: play together: lessons now have Read it blocks.');
   // No word list.
   p = learningPath({ data, reading: null, progress, recorded: new Set(G1), readiness: three });
   assert.equal(byId(p, 'first').status, 'todo');

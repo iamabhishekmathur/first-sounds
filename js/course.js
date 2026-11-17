@@ -60,7 +60,7 @@ export function learningPath({ data, reading = null, progress, recorded, readine
       id: 'hear', title: 'Hear the sounds',
       status: status(total > 0 && s1 === total, stageStarted(progress, 1, targets)),
       bars: [{ label: 'Solid in Hear it', value: s1, total }],
-      text: 'Play Hear it together: a sound is solid when 5 of its last 6 rounds are right first time, on at least 2 different days.',
+      text: 'Play Hear it together: a sound is solid when 5 of its last 6 rounds are good (right first time, answered quickly and without help), on at least 2 different days.',
     },
     {
       id: 'letters', title: 'Know the letters',
@@ -81,7 +81,7 @@ export function learningPath({ data, reading = null, progress, recorded, readine
       status: !reading ? 'todo' : status(l1.total > 0 && l1.solid === l1.total, l1.started > 0),
       bars: [{ label: 'Level 1 words solid', value: l1.solid, total: l1.total, practised: l1.practised }],
       text: reading
-        ? 'A word is ready once all its sounds are solid in See it and you have recorded it (studio, Words tab). It is solid after 5 of its last 6 picture choices are right first time, on 2 different days.'
+        ? 'A word is ready once all its sounds are solid in See it and you have recorded it (studio, Words tab). It is solid after 5 of its last 6 picture choices are good (right first time and quick), on 2 different days.'
         : 'Reading words are not available: the word list (data/reading.json) is missing or has problems.',
     },
     {
@@ -145,9 +145,9 @@ export function learningPath({ data, reading = null, progress, recorded, readine
     } else if (rec.next.length && avail.length < 4) {
       next = `Next: record ${avail.length ? 'more' : 'the first'} words ${studio}: ${listText(rec.next.map((w) => w.word))}.`;
     } else if (!anyWordRounds) {
-      next = 'Next: play together: every third round is now a reading round.';
+      next = 'Next: play together: lessons now have Read it blocks.';
     } else {
-      next = `Next: keep playing together. ${current === 'first' ? 'Level 1 words' : 'Words'} become solid with 5 of 6 right picture choices over 2 days${rec.next.length ? `; you can also record more words ${studio}` : ''}.`;
+      next = `Next: keep playing together. ${current === 'first' ? 'Level 1 words' : 'Words'} become solid with 5 of 6 good (right and quick) picture choices over 2 days${rec.next.length ? `; you can also record more words ${studio}` : ''}.`;
     }
   }
   for (const m of milestones) m.current = m.id === current;

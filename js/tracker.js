@@ -9,6 +9,10 @@
 import {
   soundStatus, historyOf, introOrder, soundModes, targetEligibleIds, readinessPassedDays, HISTORY_KEEP,
 } from './logic.js';
+import { speedOk, medianWith, median, histOf, aggRows, readLessonDay } from './rollup.js';
+import { abandonment } from './lesson.js';
+
+export { abandonment };
 
 export const READINESS_DAYS_NEEDED = 3;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -70,8 +74,20 @@ export function hasAnyPlay(progress, sessions) {
  * A session counts with its own totals; a round counts by itself only if it has no known session.
  * checked: rounds with a right or wrong answer (practised reading rounds have none), for accuracy.
  */
-export function dailyActivity(progress, sessions) {
+export function dailyActivity(progress, sessions, lessonDays = null) {
   const map = new Map();
+  // Lessons older than 30 days are in the daily aggregates (js/rollup.js), with their totals.
+  for (const [d, row] of Object.entries(lessonDays || {})) {
+    if (!isDay(d)) continue;
+    const x = readLessonDay(row);
+    if (!map.has(d)) map.set(d, { rounds: 0, correct: 0, checked: 0, sessions: 0, ms: 0 });
+    const y = map.get(d);
+    y.sessions += x.lessons;
+    y.rounds += x.rounds;
+    y.correct += x.correct;
+    y.checked += x.checked;
+    y.ms += x.ms;
+  }
   const at = (d) => {
     if (!map.has(d)) map.set(d, { rounds: 0, correct: 0, checked: 0, sessions: 0, ms: 0 });
     return map.get(d);
@@ -118,8 +134,8 @@ export function daysPractisedBetween(daily, from, to) {
 }
 
 /** Daily rounds and first-try accuracy for the n days ending today, oldest first. */
-export function dailySeries(progress, sessions, today, n = 30) {
-  const daily = dailyActivity(progress, sessions);
+export function dailySeries(progress, sessions, today, n = 30, lessonDays = null) {
+  const daily = dailyActivity(progress, sessions, lessonDays);
   return dayRange(today, n).map((d) => {
     const x = daily.get(d) || { rounds: 0, correct: 0, checked: 0 };
     const checked = x.checked ?? x.rounds;
@@ -155,22 +171,23 @@ export function solidOverTime(data, progress, today, n = 30) {
 
 /* ---------- summary ---------- */
 
-export function summary({ data, progress, sessions, readiness, today }) {
-  const daily = dailyActivity(progress, sessions);
+export function summary({ data, progress, sessions, readiness, today, lessonDays = null }) {
+  const daily = dailyActivity(progress, sessions, lessonDays);
   const list = (sessions || []).filter((s) => s && s.id);
-  const ms = list.reduce((n, s) => n + Math.max(0, (Number(s.end) || 0) - (Number(s.start) || 0)), 0);
+  const old = Object.entries(lessonDays || {}).map(([d, row]) => ({ d, ...readLessonDay(row) }));
+  const ms = list.reduce((n, s) => n + Math.max(0, (Number(s.end) || 0) - (Number(s.start) || 0)), 0) + old.reduce((n, x) => n + x.ms, 0);
   const ids = [...targetEligibleIds(data)];
   const solid = {};
   for (const stage of [1, 2]) {
     const st = ids.map((id) => soundStatus(historyOf(progress, stage, id)));
     solid[stage] = { solid: st.filter((x) => x === 'solid').length, learning: st.filter((x) => x === 'learning').length, total: ids.length };
   }
-  const firstSession = list.map((s) => s.d).filter(isDay).sort()[0] || null;
+  const firstSession = [...list.map((s) => s.d), ...old.filter((x) => x.lessons).map((x) => x.d)].filter(isDay).sort()[0] || null;
   return {
-    hasPlay: hasAnyPlay(progress, list),
+    hasPlay: hasAnyPlay(progress, list) || old.length > 0,
     days7: daysPractisedBetween(daily, addDays(today, -6), today),
     days30: daysPractisedBetween(daily, addDays(today, -29), today),
-    sessions: list.length,
+    sessions: list.length + old.reduce((n, x) => n + x.lessons, 0),
     minutes: Math.round(ms / 60000),
     firstSession,
     acc7: accuracyBetween(daily, addDays(today, -6), today),
@@ -200,6 +217,10 @@ export function recentSessions(sessions, n = 10) {
       return {
         id: s.id, d: s.d, rounds: Number(s.rounds) || 0, correct: Number(s.correct) || 0, stages: s.stages || [],
         clock: `${pad(t.getHours())}:${pad(t.getMinutes())}`, part: timeOfDay(s.start), minutes: ms / 60000,
+        planned: Number(s.minutes) || null, actual: s.actual != null ? Number(s.actual) : null,
+        frac: s.frac != null ? Number(s.frac) : s.ended === 'completed' ? 1 : null,
+        ended: s.ended || null, reason: s.reason || null,
+        blocks: Array.isArray(s.blocks) ? s.blocks.map((b) => b.stage) : [],
       };
     });
 }
@@ -227,8 +248,10 @@ export function trendOf(history) {
  * status and last-6 result of each stage, days practised, last practised, and a trend for the stage
  * being worked on (See it once Hear it is solid and See it has started).
  */
-export function soundRows(data, progress, recorded = new Set()) {
+export function soundRows(data, progress, recorded = new Set(), agg = null) {
   const modes = soundModes(data);
+  const aggDays = new Map(); // sound -> days in the daily aggregates (older rounds)
+  for (const b of aggRows(agg, [1, 2])) { if (!aggDays.has(b.id)) aggDays.set(b.id, new Set()); aggDays.get(b.id).add(b.day); }
   return introOrder(data).map((s, order) => {
     const m = modes.get(s.id);
     const stages = {};
@@ -247,6 +270,7 @@ export function soundRows(data, progress, recorded = new Set()) {
         if (!last || r.d > last) last = r.d;
       }
     }
+    for (const d of aggDays.get(s.id) || []) { days.add(d); if (!last || d > last) last = d; }
     const focus = stages[1].status === 'solid' && stages[2].rounds > 0 ? 2 : 1;
     const fh = historyOf(progress, focus, s.id);
     return {
@@ -349,3 +373,147 @@ export function recordingStatus(data, recordings) {
     untrimmed: order.filter((s) => get(s.id) && !get(s.id).trimmed).map((s) => s.id),
   };
 }
+
+/* ---------- answer times ---------- */
+
+/*
+ * When an adult holds the remote and only presses the right answer, nearly every round is right
+ * first time, so accuracy says little. Answer time (rt) is the main signal: it should fall as the
+ * child learns. Speed figures use rounds with an answer time that were not interrupted (hidden part
+ * way, or over 60 s). Older days come from the daily aggregates' histograms (js/rollup.js); a median
+ * that includes them is estimated from the bins, one from raw rounds alone is exact.
+ */
+
+export const SPEED_STAGES = [1, 2, 3];
+const TREND_RATIO = 0.15;
+
+/** Raw speed-usable rounds and aggregate histograms per stage and day. */
+function speedSources(progress, agg, days = null) {
+  const raw = new Map(); // `${stage}|${day}` -> [rt]
+  for (const r of allRounds(progress)) {
+    if (!speedOk(r) || !isDay(r.d)) continue;
+    const k = `${r.stage}|${r.d}`;
+    if (!raw.has(k)) raw.set(k, []);
+    raw.get(k).push(r.rt);
+  }
+  const hists = new Map(); // `${stage}|${day}` -> [hist]
+  for (const b of aggRows(agg, [1, 2, 3], days)) {
+    const k = `${b.stage}|${b.day}`;
+    if (!hists.has(k)) hists.set(k, []);
+    hists.get(k).push(b.hist);
+  }
+  return { raw, hists };
+}
+
+function medianOver(src, stage, days) {
+  const values = [];
+  const hs = [];
+  for (const d of days) {
+    values.push(...(src.raw.get(`${stage}|${d}`) || []));
+    hs.push(...(src.hists.get(`${stage}|${d}`) || []));
+  }
+  const rounds = values.length + hs.reduce((n, h) => n + h.reduce((a, b) => a + b, 0), 0);
+  return { median: rounds ? medianWith(values, hs) : null, rounds };
+}
+
+/** 'faster' | 'slower' | 'steady' comparing a median with an earlier one (null without both). */
+export function speedTrend(now, before) {
+  if (now == null || before == null || !before) return null;
+  const r = now / before;
+  return r <= 1 - TREND_RATIO ? 'faster' : r >= 1 + TREND_RATIO ? 'slower' : 'steady';
+}
+
+/** Typical (median) answer time per stage, the last 7 days against the 7 before. */
+export function speedSummary({ progress, agg = null, days = null, today }) {
+  const src = speedSources(progress, agg, days);
+  const out = {};
+  for (const stage of SPEED_STAGES) {
+    const now = medianOver(src, stage, dayRange(today, 7));
+    const prev = medianOver(src, stage, dayRange(addDays(today, -7), 7));
+    out[stage] = { now, prev, trend: speedTrend(now.median, prev.median) };
+  }
+  return out;
+}
+
+/** Daily median answer time per stage for the n days ending today: [{ d, 1, 2, 3, n: { 1, 2, 3 } }]. */
+export function dailySpeed({ progress, agg = null, days = null, today, n = 30 }) {
+  const src = speedSources(progress, agg, days);
+  return dayRange(today, n).map((d) => {
+    const row = { d, n: {} };
+    for (const stage of SPEED_STAGES) {
+      const m = medianOver(src, stage, [d]);
+      row[stage] = m.median;
+      row.n[stage] = m.rounds;
+    }
+    return row;
+  });
+}
+
+/**
+ * Per sound or word, for one stage: the median answer time of its last 6 usable rounds, the trend
+ * against the 6 before, replays per round and the share marked "helped" (both over its last 6
+ * rounds with answer times). Slowest first. Only items with answer times are listed.
+ */
+export function speedRows(progress, stage) {
+  const out = [];
+  for (const [id, hist] of Object.entries((progress && progress[`s${stage}`]) || {})) {
+    if (!Array.isArray(hist)) continue;
+    const usable = hist.filter(speedOk);
+    if (!usable.length) continue;
+    const last = usable.slice(-6);
+    const prev = usable.slice(-12, -6);
+    const timed = hist.filter((r) => r && !r.p && typeof r.rt === 'number').slice(-6);
+    const med = median(last.map((r) => r.rt));
+    const before = prev.length >= 3 ? median(prev.map((r) => r.rt)) : null;
+    out.push({
+      id, stage, median: med, rounds: last.length, trend: speedTrend(med, before), before,
+      replays: timed.length ? timed.reduce((n, r) => n + (Number(r.replays) || 0), 0) / timed.length : 0,
+      helped: timed.length ? timed.filter((r) => r.helped).length / timed.length : 0,
+      recent: last.map((r) => r.rt),
+    });
+  }
+  return out.sort((a, b) => b.median - a.median || a.id.localeCompare(b.id));
+}
+
+/**
+ * "Answer time through the lesson": the median answer time in each 5-minute block of the lessons
+ * of the last `days` days (block 0 is the first 5 minutes). Lessons with blocks use them (and the
+ * answer-time histogram kept with each block); older sessions without blocks use 5-minute slices of
+ * their rounds. [{ block, label, median, rounds }].
+ */
+export function speedByBlock({ progress, sessions, today, days = 14 }) {
+  const from = addDays(today, -(days - 1));
+  const list = (sessions || []).filter((s) => s && s.id && isDay(s.d) && s.d >= from && s.d <= today);
+  const byId = new Map(list.map((s) => [s.id, s]));
+  const values = new Map(); // block -> [rt]
+  const hists = new Map(); // block -> [hist]
+  const add = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
+  const withHist = new Set();
+  for (const s of list) {
+    for (const b of s.blocks || []) {
+      if (Array.isArray(b.h) && b.h.length) { add(hists, b.i, b.h); withHist.add(`${s.id}|${b.i}`); }
+    }
+  }
+  for (const r of allRounds(progress)) {
+    if (!speedOk(r) || !r.ses || !byId.has(r.ses)) continue;
+    const s = byId.get(r.ses);
+    let i;
+    if (Array.isArray(s.blocks) && s.blocks.length) {
+      const b = s.blocks.find((x) => r.t >= x.start && r.t <= x.end + 1000) || s.blocks.filter((x) => r.t >= x.start).pop();
+      if (!b) continue;
+      i = b.i;
+    } else i = Math.max(0, Math.floor((r.t - s.start) / 300000));
+    if (withHist.has(`${s.id}|${i}`)) continue; // already in that block's histogram
+    add(values, i, r.rt);
+  }
+  const blocks = [...new Set([...values.keys(), ...hists.keys()])].sort((a, b) => a - b);
+  return blocks.map((i) => {
+    const v = values.get(i) || [];
+    const hs = (hists.get(i) || []).map((h) => [...h, ...new Array(Math.max(0, 15 - h.length)).fill(0)]);
+    const rounds = v.length + hs.reduce((n, h) => n + h.reduce((a, b) => a + b, 0), 0);
+    return { block: i, label: `${i * 5}–${(i + 1) * 5} min`, median: rounds ? medianWith(v, hs) : null, rounds };
+  });
+}
+
+/** A histogram of a list of answer times (re-exported for the screen's tests). */
+export { histOf };

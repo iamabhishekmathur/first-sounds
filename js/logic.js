@@ -6,6 +6,12 @@
 export const HISTORY_KEEP = 30;
 /** Reading rounds kept per word (stage 3): words are many, so fewer than per sound. */
 export const WORD_HISTORY_KEEP = 12;
+/**
+ * Raw rounds kept per item before the daily roll-up (js/rollup.js) folds the older ones into the
+ * aggregates: the roll-up keeps HISTORY_KEEP (words: WORD_HISTORY_KEEP); this only bounds the doc
+ * if a device never rolls up.
+ */
+export const RAW_CAP = 400;
 /** A sound needs at least this many words with it in a position to be tested in that position. */
 export const MIN_WORDS_FOR_MODE = 4;
 export const MIN_WORDS_FOR_TARGET = MIN_WORDS_FOR_MODE;
@@ -14,6 +20,14 @@ export const POSITION_MODES = ['start', 'end', 'anywhere'];
 export const REVIEW_SHARE = 0.25;
 export const MAX_LEARNING_BEFORE_NEW = 3;
 export const MAX_NEW_PER_SESSION = 2;
+/** The scheduler scales with the lesson: at most this many learning items before a new one. */
+export const MAX_LEARNING_CAP = 6;
+/** Quick-answer presets offered in Settings (seconds); "Auto" is the other choice. */
+export const QUICK_PRESETS = [3, 5, 8, 12];
+/** What Auto means for now (ms): 5 s for sounds (Hear it, See it), 8 s for reading. */
+export const QUICK_DEFAULT_MS = { sounds: 5000, reading: 8000 };
+/** A round slower than this (or hidden part way) is "interrupted": left out of speed figures. */
+export const RT_INTERRUPT_MS = 60000;
 
 /* ---------- small helpers ---------- */
 
@@ -153,14 +167,69 @@ export function introOrder(data) {
 
 /* ---------- mastery ---------- */
 
-/** history: [{ c: 1|0 (first-tap correct), d: 'YYYY-MM-DD' }], oldest first. */
-export function soundStatus(history) {
-  if (!history || history.length === 0) return 'not_started';
-  const last = history.slice(-6);
+/*
+ * Quick answers. A round is "good" when it is right first time (no wrong taps), not marked as
+ * helped, not interrupted, and answered within the quick-answer threshold. The threshold comes from
+ * Settings ('auto' or 3/5/8/12 s, separately for sounds and reading). The app tells these rules
+ * where to read it with configureQuick; without that, the defaults apply. Kept in one place so every
+ * rule (mastery, unlocking, choices, reading, the Learning path, the Tracker) uses the same one.
+ */
+let quickSource = null;
+
+/** fn() -> { sounds: ms, reading: ms }; null restores the defaults. */
+export function configureQuick(fn) { quickSource = typeof fn === 'function' ? fn : null; }
+
+/**
+ * The threshold Auto stands for. For now the default for its kind. HOOK: an adaptive threshold
+ * (for example from the child's own recent answer times) would be worked out here, from `rounds`.
+ */
+export function autoQuickMs(kind, rounds = null) { // eslint-disable-line no-unused-vars
+  return QUICK_DEFAULT_MS[kind] || QUICK_DEFAULT_MS.sounds;
+}
+
+/** A Settings value ('auto' or seconds) as a threshold in ms. */
+export function quickFromSetting(value, kind) {
+  const n = Number(value);
+  return value !== 'auto' && QUICK_PRESETS.includes(n) ? n * 1000 : autoQuickMs(kind);
+}
+
+/** The threshold in use for 'sounds' (stages 1 and 2) or 'reading' (stage 3), in ms. */
+export function quickMs(kind) {
+  let v = null;
+  try { v = quickSource ? Number(quickSource()[kind]) : null; } catch { v = null; }
+  return v > 0 ? v : autoQuickMs(kind);
+}
+
+export const quickKind = (stage) => (Number(stage) === 3 ? 'reading' : 'sounds');
+
+/** Hidden part way through, or slower than 60 s: left out of speed figures and never "good". */
+export const isInterrupted = (r) => !!(r && (r.interrupted || (typeof r.rt === 'number' && r.rt > RT_INTERRUPT_MS)));
+
+/** Rounds that count for mastery: all but practised reading rounds (no picture check). */
+export const isEligible = (r) => !!(r && typeof r === 'object' && !r.p);
+
+/**
+ * A good round. Rounds from before answer times (no rt) count by the old rule: right first time.
+ */
+export function isGoodRound(r, quick = quickMs('sounds')) {
+  if (!isEligible(r) || !r.c) return false;
+  if (r.helped || isInterrupted(r)) return false;
+  if (typeof r.rt !== 'number') return true;
+  return r.rt <= quick;
+}
+
+/**
+ * history: [{ c: 1|0 (first-tap correct), d: 'YYYY-MM-DD', rt?, helped?, interrupted? }], oldest first.
+ * Solid: at least 5 good rounds among the last 6 eligible ones, across at least 2 calendar days.
+ */
+export function soundStatus(history, quick = quickMs('sounds')) {
+  const elig = (history || []).filter(isEligible);
+  if (elig.length === 0) return 'not_started';
+  const last = elig.slice(-6);
   if (last.length < 6) return 'learning';
-  const correct = last.filter((r) => r.c).length;
+  const good = last.filter((r) => isGoodRound(r, quick)).length;
   const days = new Set(last.map((r) => r.d)).size;
-  return correct >= 5 && days >= 2 ? 'solid' : 'learning';
+  return good >= 5 && days >= 2 ? 'solid' : 'learning';
 }
 
 export function historyOf(progress, stage, id) {
@@ -168,7 +237,7 @@ export function historyOf(progress, stage, id) {
 }
 
 export function statusOf(progress, stage, id) {
-  return soundStatus(historyOf(progress, stage, id));
+  return soundStatus(historyOf(progress, stage, id), quickMs(quickKind(stage)));
 }
 
 /**
@@ -179,15 +248,23 @@ export function recordRound(progress, stage, id, correct, day, extra = null) {
   const key = `s${stage}`;
   const base = progress || {};
   const prevStage = base[key] || {};
-  const hist = [...(prevStage[id] || []), { c: correct ? 1 : 0, d: day, ...(extra || {}) }].slice(stage === 3 ? -WORD_HISTORY_KEEP : -HISTORY_KEEP);
+  const hist = [...(prevStage[id] || []), { c: correct ? 1 : 0, d: day, ...(extra || {}) }].slice(-RAW_CAP);
   return { ...base, [key]: { ...prevStage, [id]: hist } };
 }
 
-/** 2 choices normally; 3 once the sound is "going well" (solid, or 3 of the last 4 first-tap correct). */
-export function choiceCount(history) {
-  if (soundStatus(history) === 'solid') return 3;
-  const last4 = (history || []).slice(-4);
-  return last4.length === 4 && last4.filter((r) => r.c).length >= 3 ? 3 : 2;
+/** A new progress object with fields of one recorded round changed (by its id), for "helped". */
+export function amendRound(progress, stage, id, roundId, patch) {
+  const key = `s${stage}`;
+  const hist = historyOf(progress, stage, id);
+  if (!hist.some((r) => r && r.id === roundId)) return progress;
+  return { ...progress, [key]: { ...progress[key], [id]: hist.map((r) => (r && r.id === roundId ? { ...r, ...patch } : r)) } };
+}
+
+/** 2 choices normally; 3 once the sound is "going well" (solid, or 3 of the last 4 good). */
+export function choiceCount(history, quick = quickMs('sounds')) {
+  if (soundStatus(history, quick) === 'solid') return 3;
+  const last4 = (history || []).filter(isEligible).slice(-4);
+  return last4.length === 4 && last4.filter((r) => isGoodRound(r, quick)).length >= 3 ? 3 : 2;
 }
 
 /* ---------- what is available ---------- */
@@ -250,29 +327,62 @@ export function groupProgress(data, recorded) {
 
 /* ---------- choosing a target ---------- */
 
+/** Learning items allowed at once before a new one comes in: 3 + 1 per 10 lesson minutes, at most 6. */
+export function maxLearningFor(minutes) {
+  const m = Number(minutes) || 0;
+  return Math.min(MAX_LEARNING_CAP, MAX_LEARNING_BEFORE_NEW + Math.floor(m / 10));
+}
+
+/** New items per lesson per stage: about 1 per 5 minutes (at least 1). */
+export function maxNewFor(minutes) {
+  return Math.max(1, Math.round((Number(minutes) || 0) / 5));
+}
+
+/**
+ * Picks from `list`, spreading practice: never `lastId` when there is a choice, and only among the
+ * half least recently played in this lesson (`recent`: ids played, most recent last).
+ */
+export function pickSpread(list, rng, recent = [], lastId = null) {
+  const pool = list.length > 1 ? list.filter((s) => (s.id ?? s) !== lastId) : list;
+  if (pool.length <= 1) return pool[0];
+  const seen = (x) => recent.lastIndexOf(x.id ?? x);
+  const ranked = shuffle(pool, rng).sort((a, b) => seen(a) - seen(b));
+  return pick(ranked.slice(0, Math.ceil(ranked.length / 2)), rng);
+}
+
 /**
  * Mostly "learning" sounds, about a quarter review of solid ones. A new sound is introduced only
- * when no more than 3 are learning (and at most MAX_NEW_PER_SESSION per session, per stage).
+ * when no more than `maxLearning` are learning (3 by default) and at most `maxNew` per session per
+ * stage (2 by default); lessons pass values scaled to their length. review: a mixed review block,
+ * which prefers solid sounds and brings in nothing new while anything else is left.
  * Returns { sound, reason: 'review' | 'new' | 'learning' } or null.
  */
-export function chooseTarget({ cands, progress, stage, rng, lastId = null, newThisSession = 0 }) {
+export function chooseTarget({
+  cands, progress, stage, rng, lastId = null, newThisSession = 0,
+  maxLearning = MAX_LEARNING_BEFORE_NEW, maxNew = MAX_NEW_PER_SESSION, review = false, recent = [],
+}) {
   if (!cands.length) return null;
   const st = (s) => statusOf(progress, stage, s.id);
   const learning = cands.filter((s) => st(s) === 'learning');
   const solid = cands.filter((s) => st(s) === 'solid');
   const fresh = cands.filter((s) => st(s) === 'not_started');
   const notLast = (list) => (list.length > 1 ? list.filter((s) => s.id !== lastId) : list);
+  if (review) {
+    if (solid.length && (solid.length > 1 || !learning.length || solid[0].id !== lastId)) return { sound: pickSpread(solid, rng, recent, lastId), reason: 'review' };
+    if (learning.length) return { sound: pick(notLast(learning), rng), reason: 'learning' };
+    if (solid.length) return { sound: solid[0], reason: 'review' };
+    return { sound: fresh[0], reason: 'new' };
+  }
 
-  const canIntroduce = fresh.length > 0 && learning.length <= MAX_LEARNING_BEFORE_NEW
-    && newThisSession < MAX_NEW_PER_SESSION;
+  const canIntroduce = fresh.length > 0 && learning.length <= maxLearning && newThisSession < maxNew;
   const r = rng();
   if (solid.length && (r < REVIEW_SHARE || (!learning.length && !canIntroduce))) {
-    return { sound: pick(notLast(solid), rng), reason: 'review' };
+    return { sound: pickSpread(solid, rng, recent, lastId), reason: 'review' };
   }
-  if (canIntroduce) return { sound: fresh[0], reason: 'new' };
+  if (canIntroduce) return { sound: notLast(fresh)[0], reason: 'new' };
   if (learning.length) return { sound: pick(notLast(learning), rng), reason: 'learning' };
   // Only not-started sounds remain but the per-session limit is reached: keep playing them anyway.
-  return { sound: fresh[0], reason: 'new' };
+  return { sound: notLast(fresh)[0], reason: 'new' };
 }
 
 /* ---------- distractors ---------- */
@@ -390,11 +500,16 @@ function hasWork(cands, progress, stage) {
 
 /**
  * Plan the next round. Returns null when nothing is playable.
+ * stage: play this stage (1 or 2) only (a lesson block); null lets the rules pick, as before.
+ * review, maxLearning, maxNew, recent: see chooseTarget.
  * { stage: 1|2, mode: 'hear'|'see-letter'|'pick-letter', position: 'start'|'end'|'anywhere', target, reason, choices }
  */
-export function planRound({ data, recorded, progress, rng, lastId = null, lastWord = null, newCount = { 1: 0, 2: 0 } }) {
-  const c1 = candidates(data, recorded, progress, 1);
-  const c2 = candidates(data, recorded, progress, 2);
+export function planRound({
+  data, recorded, progress, rng, lastId = null, lastWord = null, newCount = { 1: 0, 2: 0 },
+  stage: only = null, review = false, maxLearning, maxNew, recent = [],
+}) {
+  const c1 = only === 2 ? [] : candidates(data, recorded, progress, 1);
+  const c2 = only === 1 ? [] : candidates(data, recorded, progress, 2);
   if (!c1.length && !c2.length) return null;
   let stage;
   if (!c2.length) stage = 1;
@@ -407,6 +522,7 @@ export function planRound({ data, recorded, progress, rng, lastId = null, lastWo
   }
   const chosen = chooseTarget({
     cands: stage === 1 ? c1 : c2, progress, stage, rng, lastId, newThisSession: newCount[stage] || 0,
+    review, recent, ...(maxLearning != null ? { maxLearning } : {}), ...(maxNew != null ? { maxNew } : {}),
   });
   const target = chosen.sound;
   const targetStatus = statusOf(progress, stage, target.id);

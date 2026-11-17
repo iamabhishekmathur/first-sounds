@@ -7,7 +7,9 @@
 // Levels: 1 VC/CVC starting with a continuous sound, 2 CVC starting with a stop, 3 consonant blends,
 // 4 digraphs or unit sounds.
 
-import { soundStatus, historyOf, statusOf, readinessPassedDays, shuffle, pick, MAX_LEARNING_BEFORE_NEW, REVIEW_SHARE } from './logic.js';
+import {
+  soundStatus, historyOf, statusOf, readinessPassedDays, shuffle, pick, pickSpread, quickMs, MAX_LEARNING_BEFORE_NEW, REVIEW_SHARE,
+} from './logic.js';
 import { VOWEL_IDS } from './data.js';
 import { wordId, WORD_RE } from './syncdoc.js';
 
@@ -191,13 +193,14 @@ export function slideDecision(startFrac, curFrac) {
 export const checkedRounds = (history) => (history || []).filter((r) => r && !r.p);
 
 /**
- * A word's status: the same "solid" rule as sounds (5 of the last 6 first-try correct, over at least
- * 2 days) on its picture-check rounds. A word played only without a picture check is 'practised'.
+ * A word's status: the same "solid" rule as sounds (5 good rounds among the last 6, over at least
+ * 2 days; good = right first time, quick, not helped or interrupted) on its picture-check rounds,
+ * with the reading threshold. A word played only without a picture check is 'practised'.
  */
 export function wordStatus(progress, id) {
   const hist = historyOf(progress, READ_STAGE, id);
   const checked = checkedRounds(hist);
-  if (checked.length) return soundStatus(checked);
+  if (checked.length) return soundStatus(checked, quickMs('reading'));
   return hist.length ? 'practised' : 'not_started';
 }
 
@@ -270,17 +273,26 @@ export function readingSlots(total) {
  * review of solid ones; a new word only while no more than 3 are learning, and never more than
  * MAX_NEW_WORDS_PER_SESSION per session. Returns { word, reason } or null (no suitable word).
  */
-export function chooseWord({ available, progress, rng, newThisSession = 0, lastId = null }) {
+export function chooseWord({
+  available, progress, rng, newThisSession = 0, lastId = null,
+  maxLearning = MAX_LEARNING_BEFORE_NEW, maxNew = MAX_NEW_WORDS_PER_SESSION, review = false, recent = [],
+}) {
   if (!available.length) return null;
   const st = (w) => wordStatus(progress, w.id);
   const learning = available.filter((w) => st(w) === 'learning' || st(w) === 'practised');
   const solid = available.filter((w) => st(w) === 'solid');
   const fresh = available.filter((w) => st(w) === 'not_started');
   const notLast = (list) => (list.length > 1 ? list.filter((w) => w.id !== lastId) : list);
-  const canIntroduce = fresh.length > 0 && newThisSession < MAX_NEW_WORDS_PER_SESSION
-    && available.filter((w) => st(w) === 'learning').length <= MAX_LEARNING_BEFORE_NEW;
+  if (review) {
+    // A mixed review block: solid words first, then learning ones; nothing new.
+    if (solid.length) return { word: pickSpread(solid, rng, recent, lastId), reason: 'review' };
+    if (learning.length) return { word: pick(notLast(learning), rng), reason: 'learning' };
+    return null;
+  }
+  const canIntroduce = fresh.length > 0 && newThisSession < maxNew
+    && available.filter((w) => st(w) === 'learning').length <= maxLearning;
   const r = rng();
-  if (solid.length && (r < REVIEW_SHARE || (!learning.length && !canIntroduce))) return { word: pick(notLast(solid), rng), reason: 'review' };
+  if (solid.length && (r < REVIEW_SHARE || (!learning.length && !canIntroduce))) return { word: pickSpread(solid, rng, recent, lastId), reason: 'review' };
   if (canIntroduce && (!learning.length || r < 0.6)) return { word: fresh[0], reason: 'new' };
   if (learning.length) return { word: pick(notLast(learning), rng), reason: 'learning' };
   if (canIntroduce) return { word: fresh[0], reason: 'new' };
@@ -291,9 +303,9 @@ export function chooseWord({ available, progress, rng, newThisSession = 0, lastI
  * Plans a reading round, or null. speech: whether the fast version can be spoken (affects nothing
  * here, but kept in the plan for the screen). { word, reason, choices: [2] | null }.
  */
-export function planReading({ reading, progress, recorded, rng, newThisSession = 0, lastId = null }) {
+export function planReading({ reading, progress, recorded, rng, newThisSession = 0, lastId = null, ...more }) {
   const available = availableWords(reading, progress, recorded);
-  const chosen = chooseWord({ available, progress, rng, newThisSession, lastId });
+  const chosen = chooseWord({ available, progress, rng, newThisSession, lastId, ...more });
   if (!chosen) return null;
   return { word: chosen.word, reason: chosen.reason, choices: pictureChoices(chosen.word, available, rng) };
 }

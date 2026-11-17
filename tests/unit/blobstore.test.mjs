@@ -155,7 +155,7 @@ test('legacy family.json and old-path recordings are migrated, then the original
       assert.equal(d.recordings.s.durationMs, 3160);
       assert.equal(d.recordings.n.updatedAt, 1794337763934);
       assert.equal(d.recordings.n.durationMs, 500, 'duration read from the WAV header');
-      assert.equal(d.settings.roundsPerSession, 8);
+      assert.equal(d.settings.lessonMinutes, 10, 'an old rounds setting (8) becomes a lesson length');
       assert.deepEqual(roundIds(d), ['old1']);
       assert.equal(d.readiness[0].id, 'rq');
     }

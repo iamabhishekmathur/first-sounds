@@ -137,9 +137,9 @@ test('word mastery: the sound rule on picture-check rounds; no-picture rounds ar
   let q = { s3: {} };
   for (const d of ['2026-11-08', '2026-11-08', '2026-11-08', '2026-11-08', '2026-11-08', '2026-11-08']) q = recordRound(q, 3, 'w:sun', true, d);
   assert.equal(R.wordStatus(q, 'w:sun'), 'learning', 'one day is not enough');
-  // Word histories are kept shorter than sound histories.
+  // Every round is kept until the daily roll-up (js/rollup.js), which keeps the last 12 per word.
   for (let i = 0; i < 20; i++) q = recordRound(q, 3, 'w:sun', true, '2026-11-09');
-  assert.equal(q.s3['w:sun'].length, 12);
+  assert.equal(q.s3['w:sun'].length, 26);
 });
 
 test('unlock: readiness on 3 separate days or the parent override, AND at least one available word', () => {
