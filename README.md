@@ -147,8 +147,8 @@ VERCEL_TOKEN=... scripts/deploy.sh             # preview (test storage via DATA_
 VERCEL_TOKEN=... scripts/deploy.sh production  # production
 ```
 
-Commit first: uncommitted changes are not deployed. If the GitHub repo is connected to the Vercel
-project, pushing to `main` deploys production on its own; `vercel.json` rewrites `/tv.apk` to
+Commit first: uncommitted changes are not deployed. The GitHub repo is connected to the Vercel
+project, so pushing to `main` deploys production on its own; `vercel.json` rewrites `/tv.apk` to
 `tv-app/dist/first-sounds-tv.apk`, so the TV download link works with either route.
 
 Locally, `node tests/server.mjs` also serves a fake of the API (an in-memory store, using the same
