@@ -51,7 +51,9 @@ export function usableStages(stages) {
 
 /**
  * The rotation of block activities: stages with new or learning material first (stage order), then
- * stages that are all solid, then the mixed review (when there are 2 stages, or 2 solid items).
+ * stages that are all solid, then the mixed review (once there are 2 solid items to review). So
+ * whenever 2 stages have at least 2 targets each, blocks alternate between them (1, 2, 1, 2, ... or
+ * 1, 2, mix, ... once something is solid), and a lesson is never all one stage.
  */
 export function blockCycle(stages) {
   const usable = usableStages(stages);
@@ -64,7 +66,7 @@ export function blockCycle(stages) {
   const easy = usable.filter((s) => !stages[s].work);
   const solidTotal = usable.reduce((n, s) => n + (stages[s].solid || 0), 0);
   const cycle = [...work, ...easy];
-  if (usable.length >= 2 || solidTotal >= MIN_TARGETS) cycle.push('mix');
+  if (solidTotal >= MIN_TARGETS) cycle.push('mix');
   return cycle;
 }
 

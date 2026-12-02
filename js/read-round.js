@@ -72,7 +72,7 @@ export function renderReading(app, s, plan, ctx) {
   const screen = h('section', {
     class: 'screen child round reading', 'data-screen': 'round', 'data-stage': String(READ_STAGE), 'data-mode': 'read',
     'data-target': entry.id, 'data-word': entry.word, 'data-check': check ? '1' : '0', 'data-phase': phase,
-  }, ctx.topbar(), h('div', { class: 'read-area' }, word, next), promptEl);
+  }, ctx.topbar(), h('div', { class: 'read-area' }, word, next), h('div', { class: 'prompt-area' }, promptEl, ctx.hint ? ctx.hint() : null));
 
   const setPhase = (p) => { phase = p; screen.dataset.phase = p; };
 

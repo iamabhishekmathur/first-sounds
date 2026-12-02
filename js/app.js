@@ -59,6 +59,8 @@ const app = {
   sync: null,
   session: null, // the lesson being played (js/game.js)
   suspended: null, // the lesson paused while the parent area is open
+  stopDialog: null, // the Stop dialog while it is open: { keep(), end(reason), dismiss() } (js/game.js)
+  picRotation: null, // which pictures each sound has shown lately, for variety (js/logic.js noteChoices)
   saveError: null,
   // Answer times and lesson lengths use an active clock: it stops while the page is hidden or the
   // parent area is open. timeSource can be replaced in tests (a fake clock).
@@ -154,6 +156,8 @@ const app = {
     if (tv.TV && name === 'studio') name = 'parentMenu';
     const toParent = PARENT_SCREENS.has(name);
     const wasParent = PARENT_SCREENS.has(this.screen);
+    // Going anywhere else closes the Stop dialog (a parent page redrawn by a sync keeps it).
+    if (this.stopDialog && !(toParent && name === this.screen)) this.stopDialog.dismiss();
     audio.stop();
     // The gate during a lesson pauses it; the child screen (or Back) then carries on with it.
     if (toParent) game.suspendLesson(this);

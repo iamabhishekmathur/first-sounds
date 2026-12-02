@@ -68,8 +68,9 @@ button:focus-visible { outline: 4px solid var(--accent); outline-offset: 4px; }
   user-select: none;
 }
 
-.topbar { display: grid; grid-template-columns: 64px 1fr 64px; align-items: center; min-height: 64px; }
-.topbar-spacer { width: 64px; }
+.topbar { display: grid; grid-template-columns: 112px 1fr 112px; align-items: center; min-height: 64px; }
+.topbar > .gate { justify-self: start; }
+.topbar-spacer { width: 64px; justify-self: end; }
 
 .gate {
   position: relative;
@@ -92,14 +93,101 @@ button:focus-visible { outline: 4px solid var(--accent); outline-offset: 4px; }
 .lesson-fill { position: absolute; inset: 0 auto 0 0; border-radius: 999px; background: var(--accent); opacity: 0.75; transition: width 1.2s ease-out; }
 .lesson-mark { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1.5px; background: var(--bg); }
 
-/* "Answered with help": a small, calm hand on the answer for a moment. */
-.helped-mark {
-  position: absolute; left: -10px; top: -10px; width: 52px; height: 52px; border-radius: 50%;
-  display: grid; place-items: center; font: 28px/1 var(--emoji-font);
-  background: #fff; box-shadow: 0 3px 0 var(--line); pointer-events: none;
-  animation: helped-fade 1.6s ease-out forwards;
+/* Stop: a grown-up control, top right. Plain and grey, with a word: not a game choice. */
+.stop-wrap { justify-self: end; display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.stop {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 44px; padding: 6px 14px 6px 8px;
+  border: 2px solid #b9a597; border-radius: 12px;
+  background: #fffdfa; color: #4a3a31;
+  font: 600 16px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  letter-spacing: 0.02em; -webkit-user-select: none; user-select: none;
 }
-@keyframes helped-fade { 0% { opacity: 0; } 15% { opacity: 1; } 75% { opacity: 1; } 100% { opacity: 0; } }
+.stop-icon { width: 30px; height: 30px; display: inline-flex; }
+.stop-ring { width: 100%; height: 100%; }
+.stop-ring rect { fill: #6d5a4e; }
+.stop-ring circle { fill: none; stroke-width: 4; }
+.stop-ring .stop-track { stroke: #e6d6c7; }
+.stop-ring .stop-fill { stroke: var(--accent); stroke-dasharray: 101; stroke-dashoffset: 101; transform: rotate(-90deg); transform-origin: 50% 50%; }
+.stop.holding .stop-fill { animation: stop-fill var(--hold, 1000ms) linear forwards; }
+@keyframes stop-fill { to { stroke-dashoffset: 0; } }
+.stop-hint { font-size: 12px; line-height: 1; color: var(--muted); letter-spacing: 0.04em; }
+html.tv .stop-hint { display: none; }
+@media (max-width: 520px) {
+  .topbar { grid-template-columns: 56px 1fr 92px; }
+  .stop { padding: 4px 10px 4px 6px; font-size: 15px; gap: 4px; }
+  .stop-icon { width: 26px; height: 26px; }
+}
+
+/* The Stop dialog: calm, on top of everything, three big buttons. */
+.modal {
+  position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 24px;
+  background: rgba(59, 42, 34, 0.55);
+}
+.stop-card {
+  width: min(860px, 100%); background: var(--card); border-radius: 28px; padding: 28px 32px 22px;
+  box-shadow: 0 16px 40px rgba(59, 42, 34, 0.25); text-align: center;
+}
+.stop-card h2 { margin: 0 0 6px; font-size: 30px; }
+.stop-sub, .stop-note { margin: 0; color: var(--muted); }
+.stop-note { font-size: 15px; margin-top: 14px; }
+.stop-choices { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 22px; }
+.stop-choice {
+  min-height: 110px; padding: 14px; border: 3px solid var(--line); border-radius: 20px;
+  background: #fff; font-size: 22px; font-weight: 700; color: var(--ink);
+}
+.stop-choice.keep-playing { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+
+/* The grown-up hint under the round's prompt: quiet, but readable from the sofa. */
+.prompt-area { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.grownup-hint { margin: 0; font-size: 13px; color: #6f5a4c; text-align: center; }
+.gh-tag {
+  display: inline-block; padding: 1px 7px; border-radius: 6px; background: #efe3d6; color: #5c493d;
+  font-size: 0.85em; font-weight: 700; letter-spacing: 0.03em;
+}
+
+/* "Answered with help": the hand and a short label on the answer for a moment. */
+.helped-mark {
+  position: absolute; left: -12px; top: -14px; z-index: 3;
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px 6px 8px; border-radius: 999px;
+  background: #fff; color: var(--ink); box-shadow: 0 3px 0 var(--line), 0 0 0 3px var(--good-soft);
+  font: 700 17px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  white-space: nowrap; pointer-events: none;
+  animation: helped-fade 2.6s ease-out forwards;
+}
+.helped-hand { font: 28px/1 var(--emoji-font); }
+.helped-label { color: var(--good); }
+@keyframes helped-fade { 0% { opacity: 0; } 10% { opacity: 1; } 80% { opacity: 1; } 100% { opacity: 0; } }
+
+/* "For grown-ups": a calm full-screen card before the first lessons. */
+.screen.child.grownup-card { display: grid; place-items: center; grid-template-rows: 1fr; }
+.card-body {
+  width: min(880px, 100%); background: var(--card); border-radius: 28px; padding: 26px 34px 24px;
+  box-shadow: 0 10px 0 var(--line); display: grid; gap: 14px; justify-items: center;
+}
+.card-body h1 { margin: 0; font-size: 28px; color: var(--muted); letter-spacing: 0.02em; }
+.card-lines { margin: 0; padding-left: 1.4em; font-size: 20px; line-height: 1.4; display: grid; gap: 8px; justify-self: stretch; }
+.card-art { display: flex; align-items: center; gap: 18px; color: var(--muted); font-weight: 600; }
+.card-ok, .card-pic {
+  position: relative; display: grid; place-items: center; width: 92px; height: 92px; border-radius: 50%;
+  background: #4a3a31; color: #fff; font-weight: 800; font-size: 24px;
+}
+.card-pic { border-radius: 22px; background: #fff; border: 3px solid var(--line); }
+.card-pic-emoji { font: 50px/1 var(--emoji-font); }
+.card-finger { position: absolute; right: -14px; bottom: -16px; font: 40px/1 var(--emoji-font); }
+.card-ring { position: absolute; inset: -12px; width: calc(100% + 24px); height: calc(100% + 24px); transform: rotate(-90deg); }
+.card-ring circle { fill: none; stroke: var(--accent); stroke-width: 4; stroke-dasharray: 176; stroke-dashoffset: 44; }
+.card-hand { font: 40px/1 var(--emoji-font); }
+.card-stop { margin-left: 18px; }
+.card-stop-pill { display: inline-block; padding: 4px 10px; border: 2px solid #b9a597; border-radius: 10px; color: #4a3a31; background: #fffdfa; }
+.card-actions { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; justify-content: center; }
+.card-start {
+  min-height: 72px; padding: 12px 44px; border: 0; border-radius: 22px;
+  background: var(--accent); color: var(--accent-ink); font-size: 24px; font-weight: 700;
+}
+.card-never { display: inline-flex; align-items: center; gap: 10px; border: 0; background: none; color: var(--muted); font-size: 17px; padding: 8px; }
+.card-box { width: 24px; height: 24px; border: 2px solid #b9a597; border-radius: 6px; display: grid; place-items: center; background: #fff; }
+.card-never[aria-checked="true"] .card-box::after { content: "✓"; color: var(--good); font-weight: 800; }
 .ready-row { position: relative; }
 
 /* Wiggle break between blocks: a big friendly picture, a calm countdown ring, tap or OK to carry on. */
@@ -240,6 +328,18 @@ button:focus-visible { outline: 4px solid var(--accent); outline-offset: 4px; }
 .again-slot { min-height: 190px; display: flex; align-items: center; }
 .big-play.again { width: 170px; animation: appear 0.6s ease-out; }
 @keyframes float { 50% { transform: translateY(-14px); } }
+/* The celebrations take turns (js/grownup.js): each a gentle movement. */
+.celebrate-grow .done-pic { animation: grow 3s ease-out both, float 4s ease-in-out 3s infinite; }
+.celebrate-rise .done-pic { animation: rise 2.4s ease-out both; }
+.celebrate-buzz .done-pic { animation: buzz 3.2s ease-in-out infinite; }
+.celebrate-twinkle .done-pic { animation: twinkle 2.2s ease-in-out infinite; }
+.celebrate-sway .done-pic { animation: sway 3s ease-in-out infinite; transform-origin: 50% 90%; }
+.celebrate-float .done-pic { animation: float 3.4s ease-in-out infinite; }
+@keyframes grow { from { transform: scale(0.4); opacity: 0; } }
+@keyframes rise { from { transform: translateY(40px); opacity: 0; } }
+@keyframes buzz { 25% { transform: translate(-18px, -6px) rotate(-6deg); } 75% { transform: translate(18px, 4px) rotate(6deg); } }
+@keyframes twinkle { 50% { transform: scale(1.08) rotate(8deg); opacity: 0.8; } }
+@keyframes sway { 25% { transform: rotate(-5deg); } 75% { transform: rotate(5deg); } }
 @keyframes appear { from { opacity: 0; transform: scale(0.8); } }
 
 /* Portrait (phones and iPad portrait): stack the sound button above the choices. */
@@ -579,14 +679,41 @@ html.tv #app { height: 100%; position: relative; }
 html.tv #app :focus { outline: 1.3vh solid var(--focus); outline-offset: 0.9vh; }
 
 html.tv .screen.child { padding: 5vh 5vw; grid-template-rows: 11vh minmax(0, 1fr) auto; row-gap: 2vh; }
-html.tv .topbar { grid-template-columns: 11vh 1fr 11vh; min-height: 11vh; }
+html.tv .topbar { grid-template-columns: 22vh 1fr 22vh; min-height: 11vh; }
 html.tv .topbar-spacer { width: 11vh; }
+html.tv .stop { min-height: 7.4vh; padding: 1vh 2.4vh 1vh 1.4vh; gap: 1.2vh; border-width: 0.35vh; border-radius: 1.8vh; font-size: 3.2vh; }
+html.tv .stop-icon { width: 4.8vh; height: 4.8vh; }
+html.tv #app .stop:focus { outline-offset: 0.6vh; background: #fff; }
+html.tv .modal { padding: 5vh 5vw; }
+html.tv .stop-card { width: 78vw; border-radius: 4vh; padding: 5vh 5vw 4vh; }
+html.tv .stop-card h2 { font-size: 6vh; margin-bottom: 1.4vh; }
+html.tv .stop-sub { font-size: 3.2vh; }
+html.tv .stop-note { font-size: 2.6vh; margin-top: 3vh; }
+html.tv .stop-choices { gap: 3vw; margin-top: 4.5vh; }
+html.tv .stop-choice { min-height: 18vh; border-width: 0.6vh; border-radius: 3vh; font-size: 4vh; padding: 2vh; }
+html.tv #app .stop-choice:focus { outline-offset: 0.8vh; transform: scale(1.05); transition: transform 0.15s ease-out; }
+html.tv .grownup-hint { font-size: 2.5vh; margin-top: 0.6vh; }
+html.tv .helped-mark { left: -2vh; top: -2.4vh; gap: 1vh; padding: 1vh 2.2vh 1vh 1.2vh; font-size: 3vh; box-shadow: 0 0.5vh 0 var(--line), 0 0 0 0.5vh var(--good-soft); }
+html.tv .helped-hand { font-size: 4.6vh; }
+html.tv .screen.child.grownup-card { grid-template-rows: minmax(0, 1fr); }
+html.tv .card-body { width: 80vw; border-radius: 4vh; padding: 4vh 5vw; gap: 2.6vh; box-shadow: 0 1.4vh 0 var(--line); }
+html.tv .card-body h1 { font-size: 4.4vh; }
+html.tv .card-lines { font-size: 3.6vh; gap: 1.6vh; }
+html.tv .card-art { gap: 3vh; font-size: 3vh; }
+html.tv .card-ok { width: 13vh; height: 13vh; font-size: 4vh; }
+html.tv .card-ring { inset: -1.8vh; width: calc(100% + 3.6vh); height: calc(100% + 3.6vh); }
+html.tv .card-hand { font-size: 6vh; }
+html.tv .card-stop-pill { border-width: 0.3vh; border-radius: 1.4vh; padding: 0.6vh 1.6vh; }
+html.tv .card-actions { gap: 4vw; }
+html.tv .card-start { min-height: 11vh; padding: 2vh 7vh; border-radius: 3vh; font-size: 4.2vh; }
+html.tv .card-never { font-size: 3vh; gap: 1.4vh; padding: 1.4vh; }
+html.tv .card-box { width: 3.8vh; height: 3.8vh; border-width: 0.3vh; }
+html.tv #app .card-start:focus, html.tv #app .card-never:focus { transform: scale(1.04); }
 html.tv .gate { width: 9vh; height: 9vh; padding: 1.8vh; opacity: 1; color: #b0927a; }
 html.tv .gate .icon { width: 5.4vh; height: 5.4vh; }
 html.tv .gate .gate-ring { width: 9vh; height: 9vh; }
 html.tv .lesson-bar, html.tv .lesson-bar-slot { width: 46vw; height: 1.8vh; }
 html.tv .lesson-mark { width: 0.4vh; margin-left: -0.2vh; }
-html.tv .helped-mark { width: 8vh; height: 8vh; font-size: 4.6vh; left: -1.5vh; top: -1.5vh; }
 html.tv .break-skip { width: 56vh; box-shadow: 0 1.4vh 0 var(--line); }
 html.tv .break-pic { font-size: 30vh; }
 html.tv .break-ring { inset: -2vh; }

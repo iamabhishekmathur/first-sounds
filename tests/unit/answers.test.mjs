@@ -148,23 +148,29 @@ test('solid: 5 good among the last 6 eligible rounds over 2 days; thresholds app
   assert.equal(soundStatus(hidden, 5000), 'solid', 'one interrupted round of 6');
 });
 
-test('the thresholds come from the settings: Auto is the default (5 s sounds, 8 s reading), with a hook', () => {
-  assert.equal(quickFromSetting('auto', 'sounds'), 5000);
-  assert.equal(quickFromSetting('auto', 'reading'), 8000);
+test('the thresholds come from the settings: Auto is the default (8 s sounds, 10 s reading), with a hook', () => {
+  assert.equal(quickFromSetting('auto', 'sounds'), 8000);
+  assert.equal(quickFromSetting('auto', 'reading'), 10000);
   assert.equal(quickFromSetting(3, 'sounds'), 3000);
+  assert.equal(quickFromSetting(5, 'sounds'), 5000, 'the presets are unchanged');
+  assert.equal(quickFromSetting(8, 'reading'), 8000);
   assert.equal(quickFromSetting('12', 'reading'), 12000);
-  assert.equal(quickFromSetting(7, 'sounds'), 5000, 'not a preset: Auto');
+  assert.equal(quickFromSetting(7, 'sounds'), 8000, 'not a preset: Auto');
   assert.equal(autoQuickMs('reading'), QUICK_DEFAULT_MS.reading);
-  assert.equal(quickMs('sounds'), 5000, 'nothing configured: the default');
-  const slow6 = { s1: { m: DAYS6.map((d) => R(d, { rt: 6000 })) }, s3: { 'w:mat': DAYS6.map((d) => R(d, { rt: 6000 })) } };
-  assert.equal(statusOf(slow6, 1, 'm'), 'learning', '6 s is slow for a sound (5 s)');
-  assert.equal(statusOf(slow6, 3, 'w:mat'), 'solid', 'but quick for reading (8 s)');
-  assert.equal(wordStatus(slow6, 'w:mat'), 'solid');
-  configureQuick(() => ({ sounds: 8000, reading: 5000 }));
-  assert.equal(statusOf(slow6, 1, 'm'), 'solid');
-  assert.equal(wordStatus(slow6, 'w:mat'), 'learning');
+  assert.equal(quickMs('sounds'), 8000, 'nothing configured: the default');
+  const slow9 = { s1: { m: DAYS6.map((d) => R(d, { rt: 9000 })) }, s3: { 'w:mat': DAYS6.map((d) => R(d, { rt: 9000 })) } };
+  assert.equal(statusOf(slow9, 1, 'm'), 'learning', '9 s is slow for a sound (8 s)');
+  assert.equal(statusOf(slow9, 3, 'w:mat'), 'solid', 'but quick for reading (10 s)');
+  assert.equal(wordStatus(slow9, 'w:mat'), 'solid');
+  const slow7 = { s1: { m: DAYS6.map((d) => R(d, { rt: 7000 })) } };
+  assert.equal(statusOf(slow7, 1, 'm'), 'solid', '7 s answers (an adult pressing OK) are quick under the new Auto');
+  configureQuick(() => ({ sounds: 5000, reading: 5000 }));
+  assert.equal(statusOf(slow7, 1, 'm'), 'learning', 'the 5 s preset still means 5 s');
+  configureQuick(() => ({ sounds: 12000, reading: 5000 }));
+  assert.equal(statusOf(slow9, 1, 'm'), 'solid');
+  assert.equal(wordStatus(slow9, 'w:mat'), 'learning');
   configureQuick(() => { throw new Error('broken'); });
-  assert.equal(quickMs('sounds'), 5000, 'a broken source falls back to the default');
+  assert.equal(quickMs('sounds'), 8000, 'a broken source falls back to the default');
 });
 
 test('3 choices once going well uses good rounds too', () => {

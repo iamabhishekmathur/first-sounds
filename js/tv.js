@@ -49,7 +49,11 @@ export function usable(el) {
   return getComputedStyle(el).visibility !== 'hidden';
 }
 
-function root() { return document.getElementById('app'); }
+/** Where focus lives: an open dialog (the Stop dialog, inside #app), else the whole app. */
+function root() {
+  const app = document.getElementById('app');
+  return (app && app.querySelector(':scope > .modal')) || app;
+}
 
 export function focusables(r = root()) {
   return r ? [...r.querySelectorAll(FOCUSABLE)].filter(usable) : [];
@@ -91,8 +95,9 @@ export function defaultTarget(r = root()) {
   if (marked) return marked;
   const choice = [...r.querySelectorAll('.choice')].find(usable);
   if (choice) return choice;
+  // Never a grown-up control of the top bar (the gate, Stop): those are reached with Up.
   const all = focusables(r);
-  return all.find((el) => el.dataset.hold == null) || all[0] || null; // the parent gate last
+  return all.find((el) => el.dataset.hold == null && el.dataset.navTop == null) || all.find((el) => el.dataset.navTop == null) || all[0] || null;
 }
 
 function focusEl(el) {
@@ -137,7 +142,22 @@ export function move(dir) {
     a = { left: view.left, right: view.right, top: y - 1, bottom: y };
   }
   // [data-nav-explicit] (the picture speakers) is reached only through its own __nav link.
-  const list = focusables().filter((el) => el !== cur && !cur.contains(el) && !el.contains(cur) && el.dataset.navExplicit == null);
+  let list = focusables().filter((el) => el !== cur && !cur.contains(el) && !el.contains(cur) && el.dataset.navExplicit == null);
+  if (!parentPage && !cur.closest('.topbar')) {
+    // Inside a game, the top bar (the gear, Stop) is only reached with Up, from the top row: Left,
+    // Right and Down never land there. Up goes to Stop when the screen has it, else the gear.
+    const inBar = (el) => !!el.closest('.topbar');
+    const game = list.filter((el) => !inBar(el));
+    if (dir === 'up') {
+      const g = bestCandidate(dir, a, game.map((el) => el.getBoundingClientRect()));
+      if (g >= 0) return focusEl(game[g]);
+      const stop = list.find((el) => inBar(el) && el.dataset.navTop != null);
+      if (stop) return focusEl(stop);
+      list = list.filter(inBar);
+    } else list = game;
+  } else if (!parentPage && (dir === 'left' || dir === 'right')) {
+    list = list.filter((el) => !!el.closest('.topbar')); // along the top bar: the gear and Stop
+  }
   const rects = list.map((el) => el.getBoundingClientRect());
   const i = bestCandidate(dir, a, rects);
   if (!parentPage || dir === 'left' || dir === 'right') return i >= 0 ? focusEl(list[i]) : false; // clamp at the edges
@@ -189,6 +209,7 @@ function activate(el) {
 /** Back, as the wrapper's onBack and the Escape/Backspace keys: true = handled. */
 export function back(app) {
   if (!app || !document.body.dataset.ready || document.body.dataset.ready === 'error') return false;
+  if (app.stopDialog) { app.stopDialog.keep(); return true; } // Back closes the Stop dialog: keep playing
   if (app.session) {
     // A toddler cannot leave a game (or a break) by accident. "All done" goes back home (never out of the app).
     if (document.querySelector('#app [data-screen="done"]')) app.go('home');

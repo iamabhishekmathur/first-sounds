@@ -48,12 +48,20 @@ export function attachHelpHold(el, { now = () => performance.now(), onHeld, ms =
   return { cancel: end };
 }
 
-/** The small hand shown on an answer marked as helped. */
+/** How long the "Marked: with help" confirmation stays (ms). */
+export const HELPED_SHOW_MS = 2600;
+
+/**
+ * The confirmation on an answer marked as helped: the small hand and a short "Marked: with help"
+ * label, so the grown-up can see the hold worked. It fades after a moment.
+ */
 export function showHelped(el) {
   if (!el || el.querySelector('.helped-mark')) return;
-  const mark = h('span', { class: 'helped-mark', 'data-testid': 'helped-mark', 'aria-hidden': 'true' }, '🤝');
+  const mark = h('span', { class: 'helped-mark', 'data-testid': 'helped-mark', role: 'status' },
+    h('span', { class: 'helped-hand', 'aria-hidden': 'true' }, '🤝'),
+    h('span', { class: 'helped-label', 'data-testid': 'helped-label' }, 'Marked: with help'));
   el.append(mark);
-  setTimeout(() => mark.remove(), 1600);
+  setTimeout(() => mark.remove(), HELPED_SHOW_MS);
 }
 
 /** One line for the parent, used in Settings and in the parent menu. */

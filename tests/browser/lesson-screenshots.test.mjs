@@ -90,7 +90,9 @@ for (const [name, ctx] of [['iPad landscape', IPAD], ['TV 1920x1080', TV]]) {
     assert.ok(skip.y >= 0 && skip.y + skip.height <= vp.height, 'the break picture fits');
     // The parent menu during the lesson.
     if (tv) {
-      await page.keyboard.press('ArrowUp');
+      await page.keyboard.press('ArrowUp'); // Up reaches Stop, then Left the gear
+      await page.waitForFunction(() => document.activeElement && document.activeElement.matches('[data-testid="stop"]'));
+      await page.keyboard.press('ArrowLeft');
       await page.waitForFunction(() => document.activeElement && document.activeElement.matches('[data-testid="gate"]'));
       await page.keyboard.down('Enter'); await page.waitForTimeout(3200); await page.keyboard.up('Enter');
     } else await holdGate(page);

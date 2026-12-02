@@ -28,12 +28,19 @@ export async function setup() {
 /** A fresh, isolated context (own IndexedDB) with an iPad-landscape touch viewport (touch: false for the TV). */
 // Tests run with reduced motion by default (looping animations make Playwright wait for stability);
 // screenshots pass motion: 'no-preference'.
-export async function newPage(env, { viewport = IPAD_LANDSCAPE, scale = 1, mic = true, init, isMobile = false, motion = 'reduce', touch = true } = {}) {
+// The "For grown-ups" card before a lesson is skipped unless a test asks for it (card: true): it
+// marks this device as having shown it already (only when nothing is stored yet).
+export async function newPage(env, { viewport = IPAD_LANDSCAPE, scale = 1, mic = true, init, isMobile = false, motion = 'reduce', touch = true, card = false } = {}) {
   const context = await env.browser.newContext({
     viewport, deviceScaleFactor: scale, hasTouch: touch, isMobile, reducedMotion: motion,
     permissions: mic ? ['microphone'] : [],
     acceptDownloads: true,
   });
+  if (!card) {
+    await context.addInitScript(() => {
+      try { if (!localStorage.getItem('first-sounds-grownup')) localStorage.setItem('first-sounds-grownup', JSON.stringify({ shown: 99, turn: 0 })); } catch { /* no storage */ }
+    });
+  }
   if (init) await context.addInitScript(init);
   const page = await context.newPage();
   const errors = [];

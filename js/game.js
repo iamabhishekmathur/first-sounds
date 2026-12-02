@@ -6,11 +6,11 @@
 
 import { h, mount, setMode, holdGate, icon } from './ui.js';
 import {
-  planRound, recordRound, amendRound, readinessEligible, planReadiness, canPlay, maxLearningFor, maxNewFor,
+  planRound, recordRound, amendRound, readinessEligible, planReadiness, canPlay, maxLearningFor, maxNewFor, noteChoices,
 } from './logic.js';
 import * as audio from './audio.js';
 import { newId, MAX_WRONG_TAPS, LESSON_DEFAULT } from './syncdoc.js';
-import { TV } from './tv.js';
+import { TV, focusDefault } from './tv.js';
 import { readingUnlock, planReading, READ_STAGE } from './reading.js';
 import { renderReading } from './read-round.js';
 import { createRoundTimer, timingFields } from './timing.js';
@@ -20,8 +20,13 @@ import {
   MINUTE_MS, BLOCK_MINUTES, BREAK_MS, READINESS_AT, IDLE_MINUTES, AWAY_MINUTES,
 } from './lesson.js';
 import { histOf } from './rollup.js';
+import {
+  showCard, helpedCount, childName, cardLines, hintLine, celebrationAt, CELEBRATIONS, loadPrefs, savePrefs,
+} from './grownup.js';
 
 const RESOLVE_DELAY = 2200;
+/** Stop on a touch screen is a press and hold of this long (a toddler's tap does nothing). */
+export const STOP_HOLD_MS = 1000;
 const TAP = TV ? 'choose' : 'tap'; // the parent prompt's verb: the TV has a remote, not a touch screen
 
 /** How the parent prompt names each position mode ("…tap the picture that <phrase>."). */
@@ -167,11 +172,102 @@ function tickBars(app) {
 function topbar(app, s) {
   const gate = holdGate(() => app.go('parentMenu'));
   const bar = s && s.record ? lessonBar(app, s) : h('div', { class: 'lesson-bar-slot' });
-  return h('div', { class: 'topbar' }, gate, bar, h('span', { class: 'topbar-spacer' }));
+  const right = s && s.live && !s.over ? stopButton(app) : h('span', { class: 'topbar-spacer' });
+  return h('div', { class: 'topbar' }, gate, bar, right);
 }
 
 function prompt(text, ...extra) {
   return h('p', { class: 'prompt' }, text, ...extra);
+}
+
+/* ---------- Stop: a grown-up control on every lesson screen ---------- */
+
+/**
+ * The Stop button, top right, next to the progress bar. TV: reached with Up from the top row of the
+ * game (never by Left/Right, never the first focus: js/tv.js), OK opens the Stop dialog. Touch: press
+ * and hold for a second while a ring fills; a tap does nothing. A keyboard press (Enter) also opens it.
+ */
+function stopButton(app) {
+  const ring = '<svg viewBox="0 0 40 40" aria-hidden="true" class="stop-ring"><circle class="stop-track" cx="20" cy="20" r="16"/><circle class="stop-fill" cx="20" cy="20" r="16"/><rect x="14" y="14" width="12" height="12" rx="2"/></svg>';
+  const btn = h('button', {
+    class: 'stop', type: 'button', 'data-testid': 'stop', 'data-nav-top': '',
+    'aria-label': TV ? 'Stop the lesson (for grown-ups)' : 'Stop the lesson (for grown-ups): press and hold for 1 second',
+    style: `--hold:${STOP_HOLD_MS}ms`,
+  }, h('span', { class: 'stop-icon', html: ring }), h('span', { class: 'stop-label' }, 'Stop'));
+  let timer = null;
+  const cancel = () => { clearTimeout(timer); timer = null; btn.classList.remove('holding'); };
+  btn.addEventListener('pointerdown', (e) => {
+    if (e.button > 0) return;
+    e.preventDefault();
+    cancel();
+    btn.classList.add('holding');
+    timer = setTimeout(() => { timer = null; btn.classList.remove('holding'); openStop(app); }, STOP_HOLD_MS);
+  });
+  for (const t of ['pointerup', 'pointercancel', 'pointerleave']) btn.addEventListener(t, cancel);
+  btn.addEventListener('contextmenu', (e) => e.preventDefault());
+  // A tap or click (detail >= 1) does nothing: only the hold. OK on the remote or Enter on a keyboard
+  // clicks with detail 0, and opens the dialog straight away.
+  btn.addEventListener('click', (e) => { e.preventDefault(); if (e.detail === 0) openStop(app); });
+  return h('div', { class: 'stop-wrap' }, btn, h('span', { class: 'stop-hint', 'aria-hidden': 'true' }, 'hold'));
+}
+
+/**
+ * The Stop dialog, for the Stop button and the parent area's "End lesson now": "Tired / lost
+ * interest" (counts as abandoned for the lesson length), "Interrupted" (does not), "Keep playing"
+ * (where focus starts; Back does the same). The lesson clock, and with it the answer time, is paused
+ * while it is open, and the lesson waits: the next round does not start until it closes.
+ */
+export function openStop(app) {
+  const s = app.lesson();
+  if (!s || !s.live || app.stopDialog) return false;
+  const fromParent = app.suspended === s;
+  app.clock.pause('stop');
+  audio.stop();
+  let closed = false;
+  const close = () => {
+    if (closed) return false;
+    closed = true;
+    dialog.remove();
+    if (app.stopDialog === ctl) app.stopDialog = null;
+    app.clock.resume('stop');
+    return true;
+  };
+  const keep = () => {
+    if (!close()) return;
+    if (fromParent) { app.go('home'); return; } // back into the lesson
+    if (s.pendingNext && alive(app, s)) { s.pendingNext = false; next(app, s); return; }
+    if (TV) focusDefault();
+  };
+  const end = (reason) => {
+    if (!close()) return;
+    endLessonEarly(app, reason);
+    if (fromParent) app.sync?.flush();
+  };
+  const ctl = { keep, end, dismiss: close };
+  const big = (testid, label, onclick, extra = {}) => h('button', { class: `stop-choice ${testid}`, type: 'button', 'data-testid': testid, onclick, ...extra }, label);
+  const dialog = h('div', {
+    class: 'modal stop-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'stop-title', 'data-testid': 'stop-dialog',
+    onkeydown: (e) => { if (!TV && e.key === 'Escape') { e.preventDefault(); keep(); } },
+  },
+  h('div', { class: 'stop-card' },
+    h('h2', { id: 'stop-title' }, 'Stop the lesson?'),
+    h('p', { class: 'stop-sub' }, 'Everything played so far is kept, and your child sees "all done".'),
+    h('div', { class: 'stop-choices', 'data-testid': 'end-why' },
+      big('end-tired', 'Tired / lost interest', () => end('tired')),
+      big('end-interrupted', 'Interrupted', () => end('interrupted')),
+      big('keep-playing', 'Keep playing', () => keep(), { 'data-autofocus': '' })),
+    h('p', { class: 'stop-note' }, '"Interrupted" (a phone call, dinner) does not count towards shortening lessons.')));
+  app.stopDialog = ctl;
+  document.getElementById('app').append(dialog);
+  const first = dialog.querySelector('[data-testid="keep-playing"]');
+  first.focus({ preventScroll: true });
+  return true;
+}
+
+/** The grown-up hint line on round screens (unless turned off in Settings on this device). */
+export function grownupHint() {
+  if (!loadPrefs().hints) return null;
+  return h('p', { class: 'grownup-hint', 'data-testid': 'grownup-hint' }, h('span', { class: 'gh-tag' }, 'Grown-ups'), ' ', hintLine(TV));
 }
 
 export function home(app) {
@@ -204,9 +300,56 @@ function tvWaiting(app) {
     prompt('For the parent area, hold OK on the gear for 3 seconds.')));
 }
 
-export function startSession(app) {
+/** Is the "For grown-ups" card due before this lesson (js/grownup.js)? */
+function cardDue(app) {
+  const p = loadPrefs();
+  return showCard({ ...p, helped: helpedCount({ progress: app.progress, readiness: app.readiness, rollup: app.rollup }) });
+}
+
+/**
+ * The "For grown-ups" card, before the first round of the first lessons on this device (or until
+ * "helped" has been used 3 times): how to answer, how to mark help, how to stop. One button.
+ */
+function grownupCard(app) {
+  setMode('child');
+  app.session = null; // a finished lesson ("play again") is over: Back goes home from the card
+  app.screen = 'card';
+  const prefs = savePrefs({ shown: loadPrefs().shown + 1 });
+  let off = false;
+  const lines = cardLines({ tv: TV, name: childName(app.settings) });
+  const never = h('button', {
+    class: 'card-never', type: 'button', role: 'checkbox', 'aria-checked': 'false', 'data-testid': 'card-never',
+    onclick: () => { off = !off; never.setAttribute('aria-checked', String(off)); },
+  }, h('span', { class: 'card-box', 'aria-hidden': 'true' }), 'Don\'t show again');
+  const start = h('button', {
+    class: 'card-start', type: 'button', 'data-testid': 'card-start', 'data-autofocus': '',
+    onclick: () => {
+      if (off) savePrefs({ off: true });
+      app.screen = 'home';
+      startSession(app, { card: false });
+    },
+  }, 'Start lesson');
+  const art = TV
+    ? h('div', { class: 'card-art', 'aria-hidden': 'true' },
+      h('span', { class: 'card-ok' }, h('span', { html: '<svg viewBox="0 0 64 64" class="card-ring"><circle cx="32" cy="32" r="28"/></svg>' }), 'OK'),
+      h('span', { class: 'card-art-text' }, 'hold 1 s'), h('span', { class: 'card-hand' }, '🤝'),
+      h('span', { class: 'card-stop' }, '▲ Up: ', h('span', { class: 'card-stop-pill' }, '■ Stop')))
+    : h('div', { class: 'card-art', 'aria-hidden': 'true' },
+      h('span', { class: 'card-pic' }, h('span', { html: '<svg viewBox="0 0 64 64" class="card-ring"><circle cx="32" cy="32" r="28"/></svg>' }), h('span', { class: 'card-pic-emoji' }, '🍎'), h('span', { class: 'card-finger' }, '👆')),
+      h('span', { class: 'card-art-text' }, 'hold 1 s'), h('span', { class: 'card-hand' }, '🤝'),
+      h('span', { class: 'card-stop' }, 'hold ', h('span', { class: 'card-stop-pill' }, '■ Stop')));
+  mount(h('section', { class: 'screen child grownup-card', 'data-screen': 'grownup-card', 'data-shown': String(prefs.shown) },
+    h('div', { class: 'card-body' },
+      h('h1', {}, 'For grown-ups'),
+      art,
+      h('ol', { class: 'card-lines' }, lines.map((l) => h('li', {}, l))),
+      h('div', { class: 'card-actions' }, start, never))));
+}
+
+export function startSession(app, { card = true } = {}) {
   // This runs inside the tap, which is what unlocks audio and speech on iPad Safari.
   audio.unlock();
+  if (card && cardDue(app)) { grownupCard(app); return; }
   // The effective length: the parent's choice, shortened while lessons keep stopping early.
   const minutes = effectiveLength(app.settings.lessonMinutes || LESSON_DEFAULT, app.lessonAdapt);
   const now = Date.now();
@@ -214,7 +357,7 @@ export function startSession(app) {
     minutes, count: blockCount(minutes), timing: lessonTiming(app), live: true, over: false,
     playedMs: 0, lastAnswerActive: app.clock.now(), lastInput: app.clock.now(),
     block: null, blockRec: null, inBreak: false, done: 0, mixTurn: 0,
-    lastId: null, lastWord: null, lastWordId: null, recent: [], newCount: { 1: 0, 2: 0, 3: 0 },
+    lastId: null, lastWord: null, lastWordId: null, recent: [], newCount: { 1: 0, 2: 0, 3: 0 }, pendingNext: false,
     maxLearning: maxLearningFor(minutes), maxNew: maxNewFor(minutes),
     readinessDone: false, timer: null, resume: null,
   };
@@ -366,6 +509,7 @@ function endBlock(app, s) {
 
 function next(app, s) {
   if (!alive(app, s)) return;
+  if (app.stopDialog) { s.pendingNext = true; return; } // the Stop dialog is open: wait for it
   s.resume = null;
   s.timer = null;
   const b = s.block;
@@ -409,6 +553,7 @@ function playStage(app, s, stage, review) {
     const ctx = {
       alive: () => alive(app, s),
       topbar: () => topbar(app, s),
+      hint: () => grownupHint(),
       next: () => next(app, s),
       noteRound: (firstTry, t, practised) => noteSessionRound(app, s, READ_STAGE, firstTry, t, practised),
     };
@@ -418,9 +563,11 @@ function playStage(app, s, stage, review) {
   }
   const round = planRound({
     data: app.data, recorded: app.recorded(), progress: app.progress, rng: app.rng,
-    lastId: s.lastId, lastWord: s.lastWord, newCount: s.newCount, stage, ...more,
+    lastId: s.lastId, lastWord: s.lastWord, newCount: s.newCount, stage, rotation: app.picRotation, ...more,
   });
   if (!round) return false;
+  // Picture rotation and choice sets, kept for the page's life (so across lessons on the TV).
+  app.picRotation = noteChoices(app.picRotation, round.target.id, round.choices);
   if (round.reason === 'new') s.newCount[round.stage] += 1;
   s.lastId = round.target.id;
   s.recent.push(round.target.id);
@@ -434,7 +581,7 @@ function playStage(app, s, stage, review) {
 function countStrayTaps(screen, s, answers) {
   screen.addEventListener('pointerdown', (e) => {
     if (!s.timer || !(e.target instanceof Element)) return;
-    if (e.target.closest(`${answers}, [data-testid="replay"], .gate, .speaker`)) return;
+    if (e.target.closest(`${answers}, [data-testid="replay"], .gate, .stop-wrap, .speaker`)) return;
     s.timer.move();
   });
 }
@@ -566,7 +713,7 @@ function renderRound(app, s, round) {
   },
   topbar(app, s),
   h('div', { class: 'play-area' }, h('div', { class: 'lead' }, lead), h('div', { class: `choices n${choiceEls.length}` }, choiceEls)),
-  prompt(text));
+  h('div', { class: 'prompt-area' }, prompt(text), grownupHint()));
   countStrayTaps(screen, s, '.choice, .lead-letter');
   mount(screen);
   if (round.mode !== 'see-letter') setTimeout(() => alive(app, s) && playFirst(), 350);
@@ -605,12 +752,13 @@ function wiggleBreak(app, s) {
     class: 'break-skip', type: 'button', 'data-testid': 'break-skip', 'data-autofocus': TV,
     'aria-label': `Wiggle break: ${w.text} ${TV ? 'Press OK' : 'Tap'} to carry on.`, onclick: go,
   }, h('span', { class: 'break-pic', 'aria-hidden': 'true' }, w.emoji), ring, secs);
+  // While the Stop dialog is open the countdown is paused (the active clock), and it never moves on.
   const screen = h('section', { class: 'screen child wiggle-break', 'data-screen': 'break', 'data-block': String(s.block.i) },
     topbar(app, s),
     h('div', { class: 'break-center' }, skip),
     h('p', { class: 'prompt break-prompt', 'data-testid': 'break-prompt' }, h('strong', {}, 'Wiggle break! '), w.text, ` ${TV ? 'Press OK' : 'Tap'} to carry on.`));
   // A tap anywhere but the gear carries on too.
-  screen.addEventListener('click', (e) => { if (e.target instanceof Element && !e.target.closest('.gate')) go(); });
+  screen.addEventListener('click', (e) => { if (e.target instanceof Element && !e.target.closest('.gate, .stop-wrap')) go(); });
   mount(screen);
   const tick = setInterval(() => {
     if (!alive(app, s)) { clearInterval(tick); return; }
@@ -749,13 +897,19 @@ function done(app, s) {
   const slot = h('div', { class: 'again-slot' });
   const bar = topbar(app, s);
   if (TV) bar.querySelector('.gate').dataset.autofocus = ''; // until "play again" appears
-  mount(h('section', { class: 'screen child done', 'data-screen': 'done' },
+  // A different calm celebration each lesson, in turn (js/grownup.js); the turn is kept on the device.
+  const prefs = loadPrefs();
+  const turn = prefs.turn != null ? prefs.turn : Math.floor(app.rng() * CELEBRATIONS.length);
+  const c = celebrationAt(turn);
+  savePrefs({ turn: turn + 1 });
+  mount(h('section', { class: `screen child done celebrate-${c.anim}`, 'data-screen': 'done', 'data-celebration': c.id },
     bar,
     h('div', { class: 'done-center' },
-      h('div', { class: 'done-pic', 'aria-hidden': 'true' }, '🌻'),
+      h('div', { class: 'done-pic', 'aria-hidden': 'true' }, c.emoji),
       h('p', { class: 'done-text' }, 'all done'),
       slot),
-    prompt('All done for today. A cuddle and a chat about the pictures is a lovely way to finish.')));
+    prompt(c.text)));
+  if (c.sound && app.recordings.has(c.sound)) setTimeout(() => alive(app, s) && audio.playRecording(app.recordings.get(c.sound)), 1200);
   // No way to restart for 3 seconds, so the session has a calm ending.
   setTimeout(() => {
     if (!alive(app, s)) return;

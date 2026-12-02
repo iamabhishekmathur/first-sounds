@@ -24,8 +24,11 @@ export const MAX_NEW_PER_SESSION = 2;
 export const MAX_LEARNING_CAP = 6;
 /** Quick-answer presets offered in Settings (seconds); "Auto" is the other choice. */
 export const QUICK_PRESETS = [3, 5, 8, 12];
-/** What Auto means for now (ms): 5 s for sounds (Hear it, See it), 8 s for reading. */
-export const QUICK_DEFAULT_MS = { sounds: 5000, reading: 8000 };
+/**
+ * What Auto means (ms): 8 s for sounds (Hear it, See it), 10 s for reading. An adult presses OK on
+ * the remote after the child has answered out loud, so a quick answer takes longer than a tap.
+ */
+export const QUICK_DEFAULT_MS = { sounds: 8000, reading: 10000 };
 /** A round slower than this (or hidden part way) is "interrupted": left out of speed figures. */
 export const RT_INTERRUPT_MS = 60000;
 
@@ -260,10 +263,18 @@ export function amendRound(progress, stage, id, roundId, patch) {
   return { ...progress, [key]: { ...progress[key], [id]: hist.map((r) => (r && r.id === roundId ? { ...r, ...patch } : r)) } };
 }
 
-/** 2 choices normally; 3 once the sound is "going well" (solid, or 3 of the last 4 good). */
+/** A sound gets 3 choices once it has this many eligible rounds in the stage (even if not solid). */
+export const THREE_CHOICES_AFTER = 6;
+
+/**
+ * 2 choices for a sound's first rounds; 3 once it has at least 6 eligible rounds in the stage, or is
+ * "going well" (solid, or 3 of the last 4 good).
+ */
 export function choiceCount(history, quick = quickMs('sounds')) {
+  const elig = (history || []).filter(isEligible);
+  if (elig.length >= THREE_CHOICES_AFTER) return 3;
   if (soundStatus(history, quick) === 'solid') return 3;
-  const last4 = (history || []).filter(isEligible).slice(-4);
+  const last4 = elig.slice(-4);
   return last4.length === 4 && last4.filter((r) => isGoodRound(r, quick)).length >= 3 ? 3 : 2;
 }
 
@@ -291,16 +302,74 @@ export function unlockedGroups(data, recorded, progress) {
   return open;
 }
 
+/* ---------- See it earlier, and new sounds when the child is stuck ---------- */
+
+/** A sound enters See it after this many eligible Hear it rounds, on at least SEE_EARLY_DAYS days. */
+export const SEE_EARLY_ROUNDS = 8;
+export const SEE_EARLY_DAYS = 2;
+/** "Stuck": every learning sound has had this many eligible Hear it rounds, on this many days... */
+export const STUCK_ROUNDS = 10;
+export const STUCK_DAYS = 3;
+/** ...and none became solid in the last this many practice days (days with Hear it rounds). */
+export const STUCK_RECENT_DAYS = 3;
+
+/** Eligible rounds and the number of different days they were played on. */
+export function practiceOf(history) {
+  const elig = (history || []).filter(isEligible);
+  return { rounds: elig.length, days: new Set(elig.map((r) => r.d)).size };
+}
+
+/**
+ * Has the sound heard enough to meet its letter in See it? Solid in Hear it, or at least 8 eligible
+ * Hear it rounds on at least 2 different days. Hearing still comes first: a sound never reaches
+ * See it before it has had real Hear it practice.
+ */
+export function seeItReady(progress, id) {
+  if (statusOf(progress, 1, id) === 'solid') return true;
+  const p = practiceOf(historyOf(progress, 1, id));
+  return p.rounds >= SEE_EARLY_ROUNDS && p.days >= SEE_EARLY_DAYS;
+}
+
+/** The status a history had at the end of `day` (only rounds up to that day count). */
+export function statusAsOf(history, day, quick = quickMs('sounds')) {
+  return soundStatus((history || []).filter((r) => r && r.d <= day), quick);
+}
+
+/**
+ * Is Hear it stuck? `ids`: the sounds of Hear it (stage 1 candidates). Stuck when at least one is
+ * learning, every learning one has at least 10 eligible rounds across at least 3 different days, and
+ * none became solid in the last 3 practice days (days with any Hear it round among `ids`). Then the
+ * next sound in order may come in, even from the next group (see candidates and chooseTarget).
+ */
+export function introStuck(progress, ids, quick = quickMs('sounds')) {
+  const hist = (id) => historyOf(progress, 1, id);
+  const learning = ids.filter((id) => soundStatus(hist(id), quick) === 'learning');
+  if (!learning.length) return false;
+  if (!learning.every((id) => { const p = practiceOf(hist(id)); return p.rounds >= STUCK_ROUNDS && p.days >= STUCK_DAYS; })) return false;
+  const days = [...new Set(ids.flatMap((id) => hist(id).filter(isEligible).map((r) => r.d)))].sort();
+  if (days.length < STUCK_RECENT_DAYS) return false;
+  const before = days[days.length - STUCK_RECENT_DAYS - 1] || ''; // the last practice day before the window
+  // A sound that is solid now but was not at the end of `before` became solid within the window.
+  return !ids.some((id) => soundStatus(hist(id), quick) === 'solid' && statusAsOf(hist(id), before, quick) !== 'solid');
+}
+
 /** Target candidates for a stage, in introduction order. */
 export function candidates(data, recorded, progress, stage) {
   const eligible = targetEligibleIds(data);
   if (stage === 1) {
     const open = unlockedGroups(data, recorded, progress);
-    return introOrder(data).filter((s) => eligible.has(s.id) && recorded.has(s.id) && open.has(s.group));
+    const usable = (s) => eligible.has(s.id) && recorded.has(s.id);
+    const list = introOrder(data).filter((s) => usable(s) && open.has(s.group));
+    if (introStuck(progress, list.map((s) => s.id), quickMs('sounds'))) {
+      // Stuck: the next group opens too (its sounds still come in one at a time, in order, within
+      // the learning cap). Once one of them has been played, the group stays open by the rule above.
+      const groups = [...new Set(data.sounds.map((s) => s.group))].sort((a, b) => a - b);
+      const nextGroup = groups.find((g) => !open.has(g) && introOrder(data).some((s) => s.group === g && usable(s)));
+      if (nextGroup != null) return introOrder(data).filter((s) => usable(s) && (open.has(s.group) || s.group === nextGroup));
+    }
+    return list;
   }
-  return introOrder(data).filter(
-    (s) => eligible.has(s.id) && recorded.has(s.id) && statusOf(progress, 1, s.id) === 'solid',
-  );
+  return introOrder(data).filter((s) => eligible.has(s.id) && recorded.has(s.id) && seeItReady(progress, s.id));
 }
 
 /**
@@ -367,22 +436,48 @@ export function chooseTarget({
   const solid = cands.filter((s) => st(s) === 'solid');
   const fresh = cands.filter((s) => st(s) === 'not_started');
   const notLast = (list) => (list.length > 1 ? list.filter((s) => s.id !== lastId) : list);
-  if (review) {
-    if (solid.length && (solid.length > 1 || !learning.length || solid[0].id !== lastId)) return { sound: pickSpread(solid, rng, recent, lastId), reason: 'review' };
-    if (learning.length) return { sound: pick(notLast(learning), rng), reason: 'learning' };
-    if (solid.length) return { sound: solid[0], reason: 'review' };
-    return { sound: fresh[0], reason: 'new' };
-  }
+  const chosen = pickTarget();
+  return chosen && avoidTriple(chosen, cands, recent, rng, st);
 
-  const canIntroduce = fresh.length > 0 && learning.length <= maxLearning && newThisSession < maxNew;
-  const r = rng();
-  if (solid.length && (r < REVIEW_SHARE || (!learning.length && !canIntroduce))) {
-    return { sound: pickSpread(solid, rng, recent, lastId), reason: 'review' };
+  function pickTarget() {
+    if (review) {
+      if (solid.length && (solid.length > 1 || !learning.length || solid[0].id !== lastId)) return { sound: pickSpread(solid, rng, recent, lastId), reason: 'review' };
+      if (learning.length) return { sound: pick(notLast(learning), rng), reason: 'learning' };
+      if (solid.length) return { sound: solid[0], reason: 'review' };
+      return { sound: fresh[0], reason: 'new' };
+    }
+
+    // Stuck in Hear it (see introStuck): the next sound may come in although more are learning, up
+    // to MAX_LEARNING_CAP learning at once.
+    const stuck = stage === 1 && fresh.length > 0 && learning.length > maxLearning
+      && introStuck(progress, cands.map((s) => s.id));
+    const roomForNew = learning.length <= maxLearning || (stuck && learning.length < MAX_LEARNING_CAP);
+    const canIntroduce = fresh.length > 0 && roomForNew && newThisSession < maxNew;
+    const r = rng();
+    if (solid.length && (r < REVIEW_SHARE || (!learning.length && !canIntroduce))) {
+      return { sound: pickSpread(solid, rng, recent, lastId), reason: 'review' };
+    }
+    if (canIntroduce) return { sound: notLast(fresh)[0], reason: 'new' };
+    if (learning.length) return { sound: pick(notLast(learning), rng), reason: 'learning' };
+    // Only not-started sounds remain but the per-session limit is reached: keep playing them anyway.
+    return { sound: notLast(fresh)[0], reason: 'new' };
   }
-  if (canIntroduce) return { sound: notLast(fresh)[0], reason: 'new' };
-  if (learning.length) return { sound: pick(notLast(learning), rng), reason: 'learning' };
-  // Only not-started sounds remain but the per-session limit is reached: keep playing them anyway.
-  return { sound: notLast(fresh)[0], reason: 'new' };
+}
+
+/**
+ * Never the same target three times in a row: when the last two of `recent` are the chosen sound
+ * and any other candidate exists, another one is played (a learning or solid one before a new one).
+ */
+export function avoidTriple(chosen, cands, recent = [], rng = Math.random, st = () => 'learning') {
+  const id = chosen.sound.id;
+  const n = recent.length;
+  if (n < 2 || recent[n - 1] !== id || recent[n - 2] !== id) return chosen;
+  const others = cands.filter((s) => s.id !== id);
+  if (!others.length) return chosen;
+  const started = others.filter((s) => st(s) !== 'not_started');
+  const sound = started.length ? pick(started, rng) : others[0];
+  const status = st(sound);
+  return { sound, reason: status === 'solid' ? 'review' : status === 'not_started' ? 'new' : 'learning' };
 }
 
 /* ---------- distractors ---------- */
@@ -422,14 +517,19 @@ function confusableSet(data, target) {
  * sound the picture stands for in this round (the target for the answer; a distractor's first or
  * last sound; null for an 'anywhere' distractor, which stands for no single sound).
  */
-export function pickPictureChoices({ data, target, targetStatus, n, rng, avoidWord = null, mode = null }) {
+export function pickPictureChoices({
+  data, target, targetStatus, n, rng, avoidWord = null, mode = null, usedAnswers = [], avoidSet = null,
+}) {
   // A position with no words for this sound (only when asked for explicitly) falls back to anywhere.
   let position = mode || positionMode(data, target.id) || 'start';
   if (!wordsWithSound(data, target.id, position).length) position = 'anywhere';
   const own = wordsWithSound(data, target.id, position);
   if (!own.length) return [];
   const ownPool = own.length > 1 ? own.filter((w) => w.word !== avoidWord) : own;
-  const answer = pick(ownPool, rng);
+  // Picture rotation: the target's words take turns, so a picture comes back only once the others
+  // have been the answer (usedAnswers: this rotation's answers so far, see noteChoices).
+  const unused = ownPool.filter((w) => !usedAnswers.includes(w.word));
+  const answer = pick(unused.length ? unused : ownPool, rng);
   const blocked = blockedIds(data, target, targetStatus);
   const clear = (w) => (position === 'anywhere'
     ? !w.phonemes.some((p) => blocked.has(p))
@@ -449,15 +549,24 @@ export function pickPictureChoices({ data, target, targetStatus, n, rng, avoidWo
     const isConf = (k) => (position === 'anywhere' ? byKey.get(k).some((w) => w.phonemes.some((p) => conf.has(p))) : conf.has(k));
     keys = [...keys.filter(isConf), ...keys.filter((k) => !isConf(k))];
   }
-  const distractors = [];
-  const usedEmoji = new Set([answer.emoji]);
-  for (const k of keys) {
-    if (distractors.length >= n - 1) break;
-    const options = byKey.get(k).filter((w) => !usedEmoji.has(w.emoji));
-    if (!options.length) continue;
-    const w = pick(options, rng);
-    usedEmoji.add(w.emoji);
-    distractors.push(w);
+  const pickDistractors = () => {
+    const out = [];
+    const usedEmoji = new Set([answer.emoji]);
+    for (const k of keys) {
+      if (out.length >= n - 1) break;
+      const options = byKey.get(k).filter((w) => !usedEmoji.has(w.emoji));
+      if (!options.length) continue;
+      const w = pick(options, rng);
+      usedEmoji.add(w.emoji);
+      out.push(w);
+    }
+    return out;
+  };
+  let distractors = pickDistractors();
+  // Never the exact same set as this sound's previous round (a few more tries, when there is a choice).
+  for (let tries = 0; tries < 6 && avoidSet && choiceSetKey([answer, ...distractors].map((w) => w.word)) === avoidSet; tries++) {
+    keys = shuffle(keys, rng);
+    distractors = pickDistractors();
   }
   const toChoice = (w, correct) => ({
     kind: 'word', word: w.word, emoji: w.emoji, soundId: correct ? target.id : soundAt(w, position), correct, position,
@@ -469,27 +578,59 @@ export function pickPictureChoices({ data, target, targetStatus, n, rng, avoidWo
  * Letter choices: the target's grapheme plus n-1 others, all displaying different graphemes.
  * Prefers distractor sounds the parent has recorded (familiar to the family), falls back to any.
  */
-export function pickLetterChoices({ data, target, targetStatus, n, rng, preferIds = new Set() }) {
+export function pickLetterChoices({ data, target, targetStatus, n, rng, preferIds = new Set(), avoidSet = null }) {
   const blocked = blockedIds(data, target, targetStatus);
   const pool = data.sounds.filter((s) => !blocked.has(s.id));
-  let ordered = [
-    ...shuffle(pool.filter((s) => preferIds.has(s.id)), rng),
-    ...shuffle(pool.filter((s) => !preferIds.has(s.id)), rng),
-  ];
-  if (targetStatus === 'solid' && rng() < 0.5) {
-    const conf = confusableSet(data, target);
-    ordered = [...ordered.filter((s) => conf.has(s.id)), ...ordered.filter((s) => !conf.has(s.id))];
-  }
-  const used = new Set([displayGrapheme(target)]);
-  const picked = [];
-  for (const s of ordered) {
-    if (picked.length >= n - 1) break;
-    if (used.has(displayGrapheme(s))) continue;
-    used.add(displayGrapheme(s));
-    picked.push(s);
-  }
+  const pickOnce = () => {
+    let ordered = [
+      ...shuffle(pool.filter((s) => preferIds.has(s.id)), rng),
+      ...shuffle(pool.filter((s) => !preferIds.has(s.id)), rng),
+    ];
+    if (targetStatus === 'solid' && rng() < 0.5) {
+      const conf = confusableSet(data, target);
+      ordered = [...ordered.filter((s) => conf.has(s.id)), ...ordered.filter((s) => !conf.has(s.id))];
+    }
+    const used = new Set([displayGrapheme(target)]);
+    const out = [];
+    for (const s of ordered) {
+      if (out.length >= n - 1) break;
+      if (used.has(displayGrapheme(s))) continue;
+      used.add(displayGrapheme(s));
+      out.push(s);
+    }
+    return out;
+  };
+  let picked = pickOnce();
+  for (let tries = 0; tries < 6 && avoidSet && choiceSetKey([target, ...picked].map(displayGrapheme)) === avoidSet; tries++) picked = pickOnce();
   const toChoice = (s, correct) => ({ kind: 'letter', grapheme: displayGrapheme(s), soundId: s.id, correct });
   return shuffle([toChoice(target, true), ...picked.map((s) => toChoice(s, false))], rng);
+}
+
+/* ---------- variety: picture rotation and choice sets ---------- */
+
+/** A choice set as a string, whatever its order (words, or the letters shown). */
+export function choiceSetKey(items) {
+  return [...items].map(String).sort().join('|');
+}
+
+/** The key of a round's choices (as returned by pickPictureChoices or pickLetterChoices). */
+export const choicesKey = (choices) => choiceSetKey(choices.map((c) => (c.kind === 'word' ? c.word : c.grapheme)));
+
+/**
+ * The rotation state after a round: { used: { [targetId]: [answer words] }, last: { [targetId]: key } }.
+ * The answer word joins the target's rotation; when it was already in it (every picture has had its
+ * turn), a new rotation starts with it. Pure: returns a new object.
+ */
+export function noteChoices(rotation, targetId, choices) {
+  const rot = rotation || {};
+  const used = { ...(rot.used || {}) };
+  const last = { ...(rot.last || {}), [targetId]: choicesKey(choices) };
+  const answer = choices.find((c) => c.correct);
+  if (answer && answer.kind === 'word') {
+    const prev = used[targetId] || [];
+    used[targetId] = prev.includes(answer.word) ? [answer.word] : [...prev, answer.word];
+  }
+  return { used, last };
 }
 
 /* ---------- planning a round ---------- */
@@ -506,7 +647,7 @@ function hasWork(cands, progress, stage) {
  */
 export function planRound({
   data, recorded, progress, rng, lastId = null, lastWord = null, newCount = { 1: 0, 2: 0 },
-  stage: only = null, review = false, maxLearning, maxNew, recent = [],
+  stage: only = null, review = false, maxLearning, maxNew, recent = [], rotation = null,
 }) {
   const c1 = only === 2 ? [] : candidates(data, recorded, progress, 1);
   const c2 = only === 1 ? [] : candidates(data, recorded, progress, 2);
@@ -529,13 +670,17 @@ export function planRound({
   const n = choiceCount(historyOf(progress, stage, target.id));
   const position = positionMode(data, target.id) || 'start';
   const base = { stage, target, reason: chosen.reason, targetStatus, position };
+  const vary = {
+    usedAnswers: (rotation && rotation.used && rotation.used[target.id]) || [],
+    avoidSet: (rotation && rotation.last && rotation.last[target.id]) || null,
+  };
   if (stage === 1) {
-    return { ...base, mode: 'hear', choices: pickPictureChoices({ data, target, targetStatus, n, rng, avoidWord: lastWord, mode: position }) };
+    return { ...base, mode: 'hear', choices: pickPictureChoices({ data, target, targetStatus, n, rng, avoidWord: lastWord, mode: position, ...vary }) };
   }
   if (rng() < 0.5) {
-    return { ...base, mode: 'see-letter', choices: pickPictureChoices({ data, target, targetStatus, n, rng, avoidWord: lastWord, mode: position }) };
+    return { ...base, mode: 'see-letter', choices: pickPictureChoices({ data, target, targetStatus, n, rng, avoidWord: lastWord, mode: position, ...vary }) };
   }
-  return { ...base, mode: 'pick-letter', choices: pickLetterChoices({ data, target, targetStatus, n, rng, preferIds: recorded }) };
+  return { ...base, mode: 'pick-letter', choices: pickLetterChoices({ data, target, targetStatus, n, rng, preferIds: recorded, avoidSet: vary.avoidSet }) };
 }
 
 /* ---------- readiness check ---------- */

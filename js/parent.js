@@ -12,9 +12,10 @@ import { TV } from './tv.js';
 import { wordsToRecord, stretched, unsolidSounds, blendReady, READINESS_DAYS_NEEDED } from './reading.js';
 import { LESSON_LENGTHS } from './syncdoc.js';
 import { QUICK_PRESETS, QUICK_DEFAULT_MS } from './logic.js';
-import { readingState, endLessonEarly } from './game.js';
+import { readingState, openStop } from './game.js';
 import { helpLine } from './help.js';
 import { effectiveLength } from './lesson.js';
+import { loadPrefs, savePrefs, hintLine } from './grownup.js';
 
 const STATUS_LABEL = { not_started: 'not started', learning: 'learning', solid: 'solid' };
 
@@ -230,30 +231,21 @@ export function tvSetup(app) {
 
 /* ---------- parent menu ---------- */
 
-/** While a lesson is paused in the parent area: carry on, or end it now (everything is kept). */
+/**
+ * While a lesson is paused in the parent area: carry on, or end it now (everything is kept). "End
+ * lesson now" opens the same Stop dialog as the Stop button on the child screens (js/game.js).
+ */
 function lessonCard(app) {
   const s = app.suspended;
   if (!s || !s.live) return null;
-  const why = h('div', { 'data-testid': 'end-why' });
   const played = Math.round(Math.max(0, Date.now() - s.record.start) / 60000);
   return h('div', { class: 'p-card lesson-card', 'data-testid': 'lesson-card' },
     h('h2', {}, 'A lesson is in progress'),
     h('p', {}, `${s.minutes}-minute lesson, block ${(s.block ? s.block.i : 0) + 1} of ${s.count}, ${s.record.rounds} round${s.record.rounds === 1 ? '' : 's'} so far${played ? ` (started ${played} min ago)` : ''}. It is paused while you are here.`),
     h('div', { class: 'p-actions' },
       h('button', { class: 'p-btn primary', type: 'button', 'data-testid': 'resume-lesson', 'data-autofocus': '', onclick: () => app.go('home') }, 'Back to the lesson'),
-      h('button', { class: 'p-btn', type: 'button', 'data-testid': 'end-lesson', onclick: () => askWhy() }, 'End lesson now')),
-    why,
-    h('p', { class: 'p-muted' }, 'Ending now saves everything played and shows your child the "all done" screen.'));
-  function askWhy() {
-    const end = (reason) => { app.screen = 'lesson'; endLessonEarly(app, reason); app.sync?.flush(); };
-    why.replaceChildren(
-      h('p', {}, 'Why are you ending it? This helps choose the right lesson length.'),
-      h('div', { class: 'p-actions end-why' },
-        h('button', { class: 'p-btn big', type: 'button', 'data-testid': 'end-tired', 'data-autofocus': '', onclick: () => end('tired') }, 'Tired / lost interest'),
-        h('button', { class: 'p-btn big', type: 'button', 'data-testid': 'end-interrupted', onclick: () => end('interrupted') }, 'Interrupted')),
-      h('p', { class: 'p-muted' }, '"Interrupted" (a phone call, dinner) does not count towards shortening lessons.'));
-    why.querySelector('[data-testid="end-tired"]').focus();
-  }
+      h('button', { class: 'p-btn', type: 'button', 'data-testid': 'end-lesson', onclick: () => openStop(app) }, 'End lesson now')),
+    h('p', { class: 'p-muted' }, `Ending now saves everything played and shows your child the "all done" screen. During a lesson you can also use Stop at the top right of the child screen (${TV ? 'press Up, then OK' : 'press and hold it for a second'}).`));
 }
 
 /** The one line about the "answered with help" marker. */
@@ -607,7 +599,7 @@ export function progressView(app) {
   const byDate = readinessByDate(app.readiness);
   const passed = readinessPassedDays(app.readiness);
   page('progress', 'Progress', { back: { label: 'Parent area', go: () => app.go('parentMenu') } },
-    h('p', { class: 'p-sub' }, `A sound is solid when at least 5 of its last 6 rounds were good, across at least 2 different days. A good round is right first time, answered quickly (within ${quickText(app, 'sounds')}, see Settings), and not marked as helped. Rounds from before answer times were recorded count when right first time. "See it" opens for a sound once it is solid in "Hear it".`),
+    h('p', { class: 'p-sub' }, `A sound is solid when at least 5 of its last 6 rounds were good, across at least 2 different days. A good round is right first time, answered quickly (within ${quickText(app, 'sounds')}, see Settings), and not marked as helped. Rounds from before answer times were recorded count when right first time. "See it" opens for a sound once it is solid in "Hear it", or once it has had at least 8 rounds of "Hear it" on at least 2 different days.`),
     h('p', { class: 'p-sub' }, `Mode is where the sound is in the picture word your child looks for: at the start when at least ${MIN_WORDS_FOR_MODE} picture words start with it, otherwise at the end, otherwise anywhere in the word. It is worked out from the word list.`),
     passed >= READINESS_DAYS_NEEDED ? notice('good', `Passed the readiness check on ${passed} different days: your child is ready to blend, so reading is open (see the Learning path).`) : null,
     h('h2', {}, 'Sounds'),
@@ -720,7 +712,7 @@ function effectiveLine(app) {
 }
 
 function quickOptions(kind) {
-  return [['auto', `Auto (${QUICK_DEFAULT_MS[kind] / 1000} seconds for now)`], ...QUICK_PRESETS.map((n) => [String(n), `${n} seconds`])];
+  return [['auto', `Auto (${QUICK_DEFAULT_MS[kind] / 1000} seconds)`], ...QUICK_PRESETS.map((n) => [String(n), `${n} seconds`])];
 }
 
 /** "5 seconds" (the threshold in use for sounds or reading). */
@@ -796,6 +788,7 @@ export function settings(app) {
       h('p', { class: 'p-muted' }, `A lesson is made of blocks of about 5 minutes (${LESSON_LENGTHS.map((m) => `${m} min: ${Math.max(1, Math.round(m / 5))}`).join(', ')}), each ending after a round. Blocks take turns between Hear it, See it, Read it (once reading has started) and a mixed review, with a wiggle break of about 45 seconds between them. You can end a lesson early from the parent area.`),
       h('h3', {}, 'Quick answer within'),
       h('p', { class: 'p-muted' }, 'When an adult holds the remote and only presses the right answer, nearly every round is right first time. So a round counts towards "solid" only when it is also answered quickly: within this time of the sound (or the pictures, in Read it).'),
+      h('p', { class: 'p-muted', 'data-testid': 'quick-auto-note' }, `Auto is ${QUICK_DEFAULT_MS.sounds / 1000} seconds for sounds and ${QUICK_DEFAULT_MS.reading / 1000} for reading words: your child answers out loud first, then the grown-up presses OK, which takes a few seconds more than a child's own tap. Pick 3 or 5 seconds for a child who taps the screen themselves.`),
       h('label', { class: 'p-row' },
         h('span', { class: 'p-row-label' }, 'Sounds (Hear it, See it)'),
         select('quick-sounds', quickOptions('sounds'), String(app.settings.quickSounds), (v) => { app.settings.quickSounds = v === 'auto' ? 'auto' : Number(v); save(); })),
@@ -810,7 +803,13 @@ export function settings(app) {
           type: 'checkbox', checked: app.settings.speakWords, 'data-testid': 'speak-words',
           onchange: (e) => { app.settings.speakWords = e.target.checked; save(); },
         }),
-        h('span', {}, `Say whole words aloud (device voice) when a picture or its speaker is ${TV ? 'chosen' : 'tapped'}. Single sounds always use your recordings.`))),
+        h('span', {}, `Say whole words aloud (device voice) when a picture or its speaker is ${TV ? 'chosen' : 'tapped'}. Single sounds always use your recordings.`)),
+      h('label', { class: 'p-row' },
+        h('input', {
+          type: 'checkbox', checked: loadPrefs().hints, 'data-testid': 'grownup-hints',
+          onchange: (e) => { savePrefs({ hints: e.target.checked }); },
+        }),
+        h('span', {}, `Show grown-up hints on this ${TV ? 'TV' : 'device'}: the "For grown-ups" card before the first few lessons, and "${hintLine(TV)}" under each round.`))),
     blendCard(app),
     TV ? null : h('div', { class: 'p-card' }, // no backups on the TV: they are made on the iPad or laptop
       h('h2', {}, 'Backup'),

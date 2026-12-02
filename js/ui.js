@@ -22,7 +22,9 @@ export function h(tag, props = {}, ...kids) {
 
 export function mount(el) {
   const root = document.getElementById('app');
-  root.replaceChildren(el);
+  // An open dialog (the Stop dialog) stays on top of whatever screen comes next.
+  const modal = root.querySelector(':scope > .modal');
+  root.replaceChildren(el, ...(modal ? [modal] : []));
   root.scrollTop = 0;
   window.scrollTo(0, 0);
   if (TV) focusDefault(); // on the TV, focus always starts on the screen's first choice or button

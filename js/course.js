@@ -66,7 +66,7 @@ export function learningPath({ data, reading = null, progress, recorded, readine
       id: 'letters', title: 'Know the letters',
       status: status(total > 0 && s2 === total, stageStarted(progress, 2, targets)),
       bars: [{ label: 'Solid in See it', value: s2, total }],
-      text: 'A sound comes to See it once it is solid in Hear it, and becomes solid there by the same rule.',
+      text: 'A sound comes to See it once it is solid in Hear it, or after 8 Hear it rounds on 2 different days, and becomes solid there by the same rule.',
     },
     {
       id: 'ready', title: 'Ready to blend',
