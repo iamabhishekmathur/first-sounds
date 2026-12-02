@@ -177,8 +177,13 @@ app (a WebView wrapper, built separately) loads `https://first-sounds-two.vercel
   and leave the field at its ends; OK on the empty code box is left to the TV's on-screen keyboard.
 - **Parent gate:** hold OK on the gear for 3 seconds (keydown with no keyup; a remote's repeated
   keydowns are ignored). A mouse or touch hold also works (3 s on the TV, 2 s elsewhere).
+- **Stop (grown-up control):** on every lesson screen (rounds, wiggle breaks, readiness, Read it) a
+  small grey "Stop" button sits top right, next to the progress bar. Up from the top row of the game
+  reaches it (thick focus ring); Left, Right and Down inside the game never land on it or on the
+  gear, and focus never starts there. Left/Right along the top bar move between the gear and Stop.
+  OK opens the Stop dialog.
 - **Back:** in the parent area, up a level (Tracker/Progress/Settings → parent menu → child home);
-  during a game (rounds, readiness), nothing; on "all done", back to the child home; on the child
+  in the Stop dialog, closes it and keeps playing; during a game (rounds, readiness), nothing; on "all done", back to the child home; on the child
   home screen, not handled, so Android exits. In a browser in TV mode, `Escape` and `Backspace` (not
   while typing in a field) do the same.
 - **Sound:** a key press unlocks audio like a tap does (the AudioContext is resumed on keydown).
@@ -351,6 +356,16 @@ status of its oldest kept rounds. A brand-new install shows an explanation inste
   `speed.test.mjs` (every new Tracker figure), `rollup.test.mjs` (roll-up, two devices rolling up at
   once, old docs, the new doc fields, a simulated year) and `budget.test.mjs` (the daily caps and the
   next day, with a fake clock and a fake server).
+- `tests/unit/variety.test.mjs`: the new Auto thresholds, See it earlier, the stuck rule, 3
+  choices, picture rotation and choice sets, no triple repeats, alternating blocks, the
+  celebration rotation, the grown-up card rule and the helped count.
+- `tests/browser/stop.test.mjs`: Stop with the remote (Up only, never Left/Right or first focus,
+  focus ring), OK and the dialog, Back keeps playing, the paused clocks and the waiting next round,
+  Tired and Interrupted, touch (a tap does nothing, a 1 s hold opens), Stop on breaks and the
+  readiness check, the parent area's "End lesson now", the grown-up card (shown, 5 lessons, don't
+  show again, helped 3 times, TV), the hint line and its setting, and "Marked: with help".
+  `grownup-screenshots.test.mjs` writes screenshots 49 to 55 and `tv-29` to `tv-35`. Browser tests
+  skip the grown-up card unless they ask for it (`newPage(env, { card: true })`).
 - `tests/browser/lessons.test.mjs`: `rt` with a fake clock (touch and TV, hidden time, the parent
   area, the readiness check), hold OK and long press for "helped", blocks and wiggle breaks (touch
   and TV), the progress bar, ending early, abandonment and the effective length, the Tracker's speed
@@ -381,6 +396,7 @@ n rounds), `?idleMs=<ms>` and `?awayMs=<ms>` (abandonment), and `?tv=1` / `?tv=0
 | `js/timing.js`, `js/help.js` | Answer times on an active clock; the "answered with help" hold |
 | `js/rollup.js` | Daily aggregates of older rounds and lessons, and their merge rules |
 | `js/budget.js` | The daily caps on server operations per device |
+| `js/grownup.js` | The "For grown-ups" card rule, hint texts, celebrations, and their per-device state |
 | `js/parent.js` | Welcome, parent menu, recording studio, progress, settings and backup |
 | `js/tracker.js`, `js/tracker-view.js` | The Tracker: pure figures, and the screen that renders them |
 | `js/ui.js`, `js/app.js` | DOM helpers and parent gate; boot, shared state, navigation |
@@ -422,7 +438,9 @@ not start. Warnings are listed under the parent menu.
   30: 6), each ending at a round boundary, timed on an active clock that stops while the page is
   hidden or the parent area is open. Blocks rotate: stages with new or learning material first, then
   stages that are all solid, then a mixed review; consecutive blocks always differ when there is
-  more than one activity. A stage with fewer than 2 targets has no blocks. A 5-minute lesson with
+  more than one activity; the mixed review joins once 2 items are solid, so with 2 stages of at
+  least 2 targets each, blocks alternate between them (1, 2, 1, ...). A stage with fewer than 2
+  targets has no blocks. A 5-minute lesson with
   several stages is one mixed block. The rotation is worked out again at each block, so a stage that
   opens during a lesson joins in. The readiness check is a bonus inside a block once half the lesson
   is played, at most once a day.
@@ -432,10 +450,18 @@ not start. Warnings are listed under the parent menu.
   at the end. No animation under reduced motion. Breaks come on top of the lesson length.
 - **Progress:** a calm bar across the top of the child screens with a small mark between blocks
   (the dots are gone), on the TV and on touch.
+- **Stop** (top right of every lesson screen, `js/game.js`): on the TV, Up then OK; on touch a 1 s
+  press and hold with a filling ring (the word "hold" under it, touch only), so a toddler's tap does
+  nothing; Enter on a keyboard opens it too. The **Stop dialog** has three big buttons: "Tired / lost
+  interest" (ends the lesson as `early`/`tired`, counted like an abandoned lesson for the lesson
+  length), "Interrupted" (`early`/`interrupted`, not counted) and "Keep playing" (where focus starts;
+  Back or Escape does the same). Both endings save everything and show "all done". While the dialog
+  is open the lesson clock and the answer time are paused (the active clock's `stop` key), a wiggle
+  break's countdown stops, and the next round waits until it closes. The dialog lives in `#app`
+  above the screen (`.modal`); remote navigation stays inside it.
 - **The parent area during a lesson** pauses it (the round waits, its time is not counted). The
   parent menu then shows "A lesson is in progress" with **Back to the lesson** and **End lesson
-  now**, which asks why with two big buttons: "Tired / lost interest" (counts as abandoned for the
-  lesson length) or "Interrupted" (does not count). Everything played is kept and the child sees
+  now**, which opens the same Stop dialog ("Keep playing" there goes back into the lesson). Everything played is kept and the child sees
   "all done" (its 3-second delay is unchanged). Back on the TV from the parent menu goes back into
   the lesson; during a lesson or a break Back does nothing.
 - **How a lesson ended** (on its session): `ended` = `completed`, `early` (with `reason`) or
@@ -464,26 +490,57 @@ not start. Warnings are listed under the parent menu.
   about a second marks the round `helped` and shows a small hand for a moment. A normal press does
   what it always did (on the TV OK answers on the way down; holding on then marks it). The gate is
   only on the gear, and a remote's repeated keydowns are ignored. The parent menu and Settings
-  explain it in one line.
+  explain it in one line. The confirmation is the hand plus a short "Marked: with help" label on the
+  answer for about 2.5 s.
+- **Teaching the grown-up** (`js/grownup.js`): a calm full-screen **"For grown-ups" card** before
+  the first round of the first 5 lessons on a device, or until "helped" has been used 3 times
+  (counted from raw rounds, readiness results and the aggregates, so on any device): let your child
+  answer out loud then press OK; HOLD OK for 1 second if they needed help; press Up to Stop to
+  finish early (touch versions: hold the picture, hold Stop), with a small illustration, one
+  "Start lesson" button and a "Don't show again" box. There is no child-name setting, so the texts
+  say "your child". A **hint line** under each round's prompt: "Grown-ups: Helped? Hold OK on the
+  answer" (touch: "Helped? Press and hold the answer."). Settings > Game > "Show grown-up hints"
+  turns both off. All of this is per device, in `localStorage` (`first-sounds-grownup`: cards
+  shown, don't show again, hints, celebration turn), never in the synced document.
+- **Celebrations:** "all done" takes turns through 6 calm variants (sunflower, rainbow, bee with the
+  parent's "z", star, cow with the parent's "m", balloon), each with its own gentle animation (none
+  under reduced motion) and parent line; consecutive lessons always differ.
 
 ## How the rules are applied
 
 - **Solid** means at least 5 good rounds among the last 6 (practised reading rounds do not count),
   across at least 2 calendar days. A **good** round is right first time (no wrong taps), not
   helped, not interrupted, and answered within the quick-answer threshold: Settings > "Quick answer
-  within", Auto, 3, 5, 8 or 12 s, separately for sounds (Auto is 5 s for now) and reading (Auto is
-  8 s for now). Rounds from before answer times (no `rt`) count by the old rule, right first time,
-  so no status drops. Auto has a hook for an adaptive threshold later (`autoQuickMs` in
+  within", Auto, 3, 5, 8 or 12 s, separately for sounds (Auto is 8 s) and reading (Auto is 10 s):
+  an adult presses OK after the child answers out loud, which takes longer than a child's own tap.
+  The presets are unchanged. Every status is worked out from the stored rounds each time, so the new
+  Auto re-evaluates existing rounds (statuses can only go up) and no round is removed. Rounds from
+  before answer times (no `rt`) count by the old rule, right first time, so no status drops. Auto has a hook for an adaptive threshold later (`autoQuickMs` in
   `js/logic.js`). The same rule drives word mastery, unlocking, the number of choices, the
   Learning path and the Tracker. Readiness passing is unchanged. A sound with fewer than 6 rounds
   is still "learning".
 - **Unlocking**: group 1 is always open. A later group opens once every target sound in the group
-  before it is recorded and solid in Hear it. A sound reaches See it once it is solid in Hear it.
+  before it is recorded and solid in Hear it.
+- **See it earlier**: a sound reaches See it once it is solid in Hear it, or once it has at least 8
+  eligible Hear it rounds on at least 2 different days (`seeItReady`). Hearing still comes first:
+  no sound meets its letter before real Hear it practice.
+- **New sounds when stuck** (`introStuck`): when every sound learning in Hear it has at least 10
+  eligible rounds on at least 3 different days, and none of the Hear it sounds became solid in the
+  last 3 practice days, the next sound in order may come in, even from the next group while the
+  previous group is not all solid (that group then stays open, as for any group the child has
+  played). The learning cap still applies, raised to at most 6 learning at once; the per-lesson
+  limit of new sounds too. Once the new sound is in, it has fewer than 10 rounds, so Hear it is no
+  longer "stuck" until it has caught up: one sound at a time.
 - **Target choice**: about a quarter of rounds review solid sounds, spread across the solid ones
   (the least recently played in the lesson first), and never the same target twice in a row. A new
-  sound is introduced only when no more than 3 + 1 per 10 lesson minutes (at most 6) are learning,
-  and about 1 per 5 lesson minutes per stage at most. Mixed review blocks bring nothing new.
-- **Choices**: 2, or 3 once a sound is going well (solid, or 3 of its last 4 right first time).
+  sound is introduced only when no more than 3 + 1 per 10 lesson minutes (at most 6) are learning
+  (or when stuck, see above), and about 1 per 5 lesson minutes per stage at most. Mixed review
+  blocks bring nothing new. Never the same target three times in a row when there is another.
+- **Choices**: 2, or 3 once a sound has at least 6 eligible rounds in the stage (or is going well:
+  solid, or 3 of its last 4 good). **Pictures rotate**: each target's words take turns as the
+  answer, so a picture comes back only after the others have had theirs, and the exact same choice
+  set (pictures or letters) never comes twice in a row for a sound (`noteChoices`; kept in memory
+  for the page's life, so across lessons on the TV).
   The right picture has the target in the sound's mode position. A distractor never contains the
   target (or a sound shown with the same letters) anywhere, has a different sound in the tested
   position from the other distractors, and while the target is not solid has none of its confusable
