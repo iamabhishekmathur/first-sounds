@@ -9,8 +9,9 @@ import { compactPath } from './course-view.js';
 import {
   summary, dailySeries, solidOverTime, recentSessions, soundRows, sortRows, SORTS, mixUps,
   recordingStatus, shortDay, relativeDay, lengthText,
-  speedSummary, dailySpeed, speedRows, speedByBlock, abandonment,
+  speedSummary, dailySpeed, speedRows, speedByBlock, abandonment, guessDaily, guessSummary, lessonGuessRate,
 } from './tracker.js';
+import { childName } from './grownup.js';
 
 const STATUS_LABEL = { not_started: 'not started', learning: 'learning', solid: 'solid' };
 const STAGE_NAME = { 1: 'Hear it', 2: 'See it', 3: 'Read it' };
@@ -72,16 +73,48 @@ function roundsChart(series) {
   return svg('Rounds played per day, last 30 days', frame([0, max / 2, max], y, (v) => String(v)) + bars + xLabels(series, x), 'chart-rounds');
 }
 
-function accuracyChart(series) {
+/**
+ * First-try accuracy per day, with chance (what tapping without listening would score with the
+ * choices played that day: 50% for 2 choices, 33% for 3, weighted by the rounds) as a dashed line
+ * over a light band below it.
+ */
+function accuracyChart(series, chance = null) {
   const band = PW / series.length;
   const x = (i) => M.l + band * i + band / 2;
   const y = (v) => M.t + PH - v * PH;
-  const pts = series.map((d, i) => ({ ...d, i })).filter((d) => d.acc != null);
+  const cps = (chance || []).map((c, i) => ({ i, v: c && c.chanceAcc })).filter((p) => p.v != null);
+  let chanceSvg = '';
+  if (cps.length) {
+    const half = band / 2;
+    const steps = cps.map((p) => `M${x(p.i) - half},${y(p.v)}H${x(p.i) + half}`).join('');
+    const area = cps.map((p) => `<rect class="tk-chance-band" x="${x(p.i) - half}" y="${y(p.v)}" width="${band}" height="${M.t + PH - y(p.v)}"/>`).join('');
+    const last = cps[cps.length - 1];
+    chanceSvg = area + `<path class="tk-chance" d="${steps}"/>`
+      + `<text class="tk-ax tk-chance-label" x="${M.l + 4}" y="${Math.min(M.t + PH - 4, y(cps[0].v) + 14)}">chance ${esc(pct(cps[0].v))}</text>`
+      + (cps.length > 1 && Math.abs(last.v - cps[0].v) > 0.02 ? `<text class="tk-ax tk-chance-label" x="${W - M.r}" y="${Math.min(M.t + PH - 4, y(last.v) + 14)}" text-anchor="end">chance ${esc(pct(last.v))}</text>` : '');
+  }
+  const pts = series.map((d, i) => ({ ...d, i, ch: chance && chance[i] ? chance[i].chanceAcc : null })).filter((d) => d.acc != null);
   const line = pts.length > 1 ? `<polyline class="tk-line" points="${pts.map((p) => `${x(p.i)},${y(p.acc)}`).join(' ')}"/>` : '';
-  const dots = pts.map((p) => `<g><circle class="tk-dot" cx="${x(p.i)}" cy="${y(p.acc)}" r="5"/><rect class="tk-hit" x="${x(p.i) - band / 2}" y="${M.t}" width="${band}" height="${PH}"><title>${esc(`${shortDay(p.d)}: ${pct(p.acc)} right first time (${p.correct} of ${p.rounds})`)}</title></rect></g>`).join('');
+  const dots = pts.map((p) => `<g><circle class="tk-dot" cx="${x(p.i)}" cy="${y(p.acc)}" r="5"/><rect class="tk-hit" x="${x(p.i) - band / 2}" y="${M.t}" width="${band}" height="${PH}"><title>${esc(`${shortDay(p.d)}: ${pct(p.acc)} right first time (${p.correct} of ${p.rounds})${p.ch != null ? `; chance ${pct(p.ch)}` : ''}`)}</title></rect></g>`).join('');
   const lastP = pts[pts.length - 1];
   const tag = lastP ? `<text class="tk-val" x="${Math.min(x(lastP.i), W - M.r)}" y="${Math.max(M.t + 10, y(lastP.acc) - 10)}" text-anchor="end">${esc(pct(lastP.acc))}</text>` : '';
-  return svg('First-try accuracy per day, last 30 days', frame([0, 0.5, 1], y, (v) => `${v * 100}%`) + line + dots + tag + xLabels(series, x), 'chart-accuracy');
+  return svg('First-try accuracy per day, last 30 days, with the chance level (tapping without listening) as a dashed line', frame([0, 0.5, 1], y, (v) => `${v * 100}%`) + chanceSvg + line + dots + tag + xLabels(series, x), 'chart-accuracy');
+}
+
+/** Share of rounds with a quick guess per day (bars), with the 30% line. */
+function guessChart(series) {
+  const band = PW / series.length;
+  const x = (i) => M.l + band * i + band / 2;
+  const y = (v) => M.t + PH - v * PH;
+  const bw = Math.max(4, band - 5);
+  const bars = series.map((d, i) => {
+    if (d.rate == null) return '';
+    const top = y(d.rate);
+    return `<g><rect class="tk-bar tk-guess-bar${d.rate > 0.3 ? ' high' : ''}" x="${x(i) - bw / 2}" y="${top}" width="${bw}" height="${Math.max(1, M.t + PH - top)}" rx="2"/>`
+      + `<rect class="tk-hit" x="${x(i) - band / 2}" y="${M.t}" width="${band}" height="${PH}"><title>${esc(`${shortDay(d.d)}: ${pct(d.rate)} of rounds with a quick guess (${d.guessed} of ${d.known})${d.est ? ', estimated' : ''}`)}</title></rect></g>`;
+  }).join('');
+  const line = `<line class="tk-limit" x1="${M.l}" x2="${W - M.r}" y1="${y(0.3)}" y2="${y(0.3)}"/><text class="tk-ax" x="${M.l + 4}" y="${y(0.3) - 5}">30%</text>`;
+  return svg('Share of rounds with a quick guess per day, last 30 days. Lower is better.', frame([0, 0.5, 1], y, (v) => `${v * 100}%`) + line + bars + xLabels(series, x), 'chart-guessing');
 }
 
 function solidChart(series, total) {
@@ -161,7 +194,7 @@ function stat(label, value, sub, testid) {
   return h('div', { class: 'tk-stat', 'data-testid': testid }, h('span', { class: 'tk-stat-label' }, label), h('strong', {}, value), sub ? h('span', { class: 'tk-stat-sub' }, sub) : null);
 }
 
-function summarySection(app, sm) {
+function summarySection(app, sm, gs) {
   const a = sm.acc7.acc;
   const b = sm.accPrev7.acc;
   let compare;
@@ -179,7 +212,9 @@ function summarySection(app, sm) {
     stat('Days practised', `${sm.days7} of the last 7`, `${sm.days30} of the last 30`, 'stat-days'),
     stat('Sessions', sm.sessions ? `${plural(sm.sessions, 'session')}` : 'none yet',
       sm.sessions ? `${plural(sm.minutes, 'minute')} in all, since ${shortDay(sm.firstSession)}` : 'recorded from now on', 'stat-sessions'),
-    stat('Right first time, last 7 days', pct(a), `${compare}. With an adult on the remote this is nearly always high: see answer speed`, 'stat-accuracy'),
+    stat('Right first time, last 7 days', pct(a), `${compare}. ${gs.now.chanceAcc != null ? `Chance is ${pct(gs.now.chanceAcc)} (tapping without listening). ` : ''}With an adult on the remote this is nearly always high: see answer speed`, 'stat-accuracy'),
+    stat('Quick guesses, last 7 days', gs.now.rate == null ? '–' : pct(gs.now.rate),
+      gs.now.rate == null ? 'no rounds this week' : `of rounds had a wrong tap within 1.5 s${gs.prev.rate != null ? ` (${pct(gs.prev.rate)} the 7 days before)` : ''}${gs.now.est ? '; earlier rounds estimated' : ''}`, 'stat-guessing'),
     stat('Solid in Hear it', `${sm.solid[1].solid} of ${sm.solid[1].total} sounds`, `${sm.solid[1].learning} learning`, 'stat-solid-1'),
     stat('Solid in See it', `${sm.solid[2].solid} of ${sm.solid[2].total} sounds`, `${sm.solid[2].learning} learning`, 'stat-solid-2'),
     stat('Readiness check', ready, `needs a right answer on ${r.needed} separate days`, 'stat-readiness'),
@@ -206,12 +241,13 @@ function speedSection(app, sp, series, blocks) {
   return h('section', { class: 'p-card', 'data-testid': 'tracker-speed' },
     h('h2', {}, 'Answer speed'),
     h('p', { class: 'p-sub tk-signal', 'data-testid': 'speed-note' }, h('strong', {}, 'Speed is the main signal. '),
-      'When an adult holds the remote and only presses the right answer, nearly every round is "right first time", so accuracy (shown further down) says little. How quickly your child answers does: it should come down as sounds become familiar. Times leave out rounds that were interrupted (the screen was off, or over a minute).'),
+      'When an adult holds the remote and only presses the right answer, nearly every round is "right first time", so accuracy (shown further down) says little. How quickly your child answers does: it should come down as sounds become familiar.'),
+    h('p', { class: 'p-sub', 'data-testid': 'speed-caption' }, 'Every time here counts only rounds answered right on the first try, without help and not interrupted (the screen was off, or over a minute). A round with a wrong tap or a quick guess never counts, so guessing cannot make answers look faster.'),
     stages.length
       ? h('div', { class: 'tk-stats', 'data-testid': 'speed-summary' }, stages.map(stat1))
       : h('p', { class: 'p-muted' }, 'No answer times yet: they are recorded from this version on.'),
     stages.length ? h('div', { class: 'tk-charts' },
-      h('div', {}, h('h3', {}, 'Typical answer time per day (lower is better)'),
+      h('div', {}, h('h3', {}, 'Typical answer time per day, right first tries only (lower is better)'),
         h('p', { class: 'tk-legend' }, [1, 2, 3].filter((st) => series.some((d) => d[st] != null)).map((st) => [h('span', { class: `tk-key sp${st}` }), ` ${STAGE_NAME[st]}  `])),
         speedChart(series)),
       h('div', { 'data-testid': 'tracker-blocks' }, h('h3', {}, 'Answer time through the lesson, last 14 days'),
@@ -243,17 +279,25 @@ function speedTableSection(app, rows) {
       : h('p', { class: 'p-muted' }, 'No answer times yet.'));
 }
 
-function overTimeSection(app, series, solid, total) {
+function overTimeSection(app, series, solid, total, guess) {
   const table = h('table', { class: 'p-table tk-small' },
-    h('thead', {}, h('tr', {}, ['Date', 'Rounds', 'Right first time', 'Solid: Hear it', 'Solid: See it'].map((t) => h('th', {}, t)))),
-    h('tbody', {}, series.map((d, i) => h('tr', {},
+    h('thead', {}, h('tr', {}, ['Date', 'Rounds', 'Right first time', 'Chance', 'Quick guesses', 'Solid: Hear it', 'Solid: See it'].map((t) => h('th', {}, t)))),
+    h('tbody', {}, series.map((d, i) => h('tr', { 'data-day': d.d },
       h('td', {}, shortDay(d.d)), h('td', {}, String(d.rounds)), h('td', {}, d.rounds ? `${d.correct} (${pct(d.acc)})` : '–'),
+      h('td', {}, pct(guess[i].chanceAcc)),
+      h('td', { 'data-testid': 'day-guessing' }, guess[i].rate == null ? '–' : `${pct(guess[i].rate)}${guess[i].est ? ' (est.)' : ''}`),
       h('td', {}, String(solid[i].s1)), h('td', {}, String(solid[i].s2)))).reverse()));
   return h('section', { class: 'p-card', 'data-testid': 'tracker-time' },
     h('h2', {}, 'Over time'),
     h('div', { class: 'tk-charts' },
       h('div', {}, h('h3', {}, 'Rounds played per day'), roundsChart(series)),
-      h('div', {}, h('h3', {}, 'Right first time per day'), accuracyChart(series)),
+      h('div', { 'data-testid': 'tracker-chance' }, h('h3', {}, 'Right first time per day, against chance'),
+        h('p', { class: 'tk-legend' }, h('span', { class: 'tk-key acc' }), ' right first time  ', h('span', { class: 'tk-key chance' }), ' chance'),
+        accuracyChart(series, guess),
+        h('p', { class: 'p-muted', 'data-testid': 'chance-note' }, 'At chance means tapping without listening: with 2 pictures half the taps are right anyway, with 3 a third. The dashed line is chance for the rounds actually played that day.')),
+      h('div', { 'data-testid': 'tracker-guessing' }, h('h3', {}, 'Quick guesses per day (lower is better)'),
+        guessChart(guess),
+        h('p', { class: 'p-muted' }, 'The share of rounds with a quick guess: a wrong tap within 1.5 seconds of the pictures being ready. Days before this was recorded are estimated from wrong taps and answer times.')),
       h('div', {},
         h('h3', {}, `Solid sounds (of ${total} game targets)`),
         h('p', { class: 'tk-legend' },
@@ -275,13 +319,14 @@ function sessionsSection(app, list) {
   return h('section', { class: 'p-card', 'data-testid': 'tracker-sessions' },
     h('h2', {}, 'Recent lessons'),
     h('div', { class: 'tk-scroll' }, h('table', { class: 'p-table' },
-      h('thead', {}, h('tr', {}, ['Date', 'Time', 'Length', 'Completed', 'Blocks', 'Rounds', 'Right first time'].map((t) => h('th', {}, t)))),
+      h('thead', {}, h('tr', {}, ['Date', 'Time', 'Length', 'Completed', 'Blocks', 'Rounds', 'Right first time', 'Quick guesses'].map((t) => h('th', {}, t)))),
       h('tbody', {}, list.map((s) => h('tr', { 'data-session': s.id },
         h('td', {}, relativeDay(s.d, app.today()) || shortDay(s.d)), h('td', { class: 'tk-nowrap' }, s.clock, h('br'), h('small', { class: 'p-muted' }, s.part)),
         h('td', { class: 'tk-nowrap' }, s.planned ? `${Math.round(s.actual ?? s.minutes)} of ${s.planned} min` : lengthText(s.minutes)),
         completionCell(s),
         h('td', {}, s.blocks.length ? s.blocks.map((b) => (b === 'mix' ? 'Mixed' : STAGE_NAME[b])).join(', ') : stageText(s.stages)),
-        h('td', {}, String(s.rounds)), h('td', {}, `${s.correct} of ${s.rounds}`)))))));
+        h('td', {}, String(s.rounds)), h('td', {}, `${s.correct} of ${s.rounds}`),
+        h('td', { 'data-testid': 'lesson-guessing' }, s.guess ? `${pct(s.guess.rate)}${s.guess.est ? ' (est.)' : ''}` : '–')))))));
 }
 
 const ENDED = { completed: 'completed', abandoned: 'abandoned', tired: 'ended: tired', interrupted: 'ended: interrupted' };
@@ -396,6 +441,15 @@ function emptySection(app) {
       : h('button', { class: 'p-btn primary', type: 'button', onclick: () => app.go('studio') }, 'Open the recording studio')));
 }
 
+/** At the top when more than 30% of the last 7 days' rounds had a quick guess. */
+function guessAlert(app, gs) {
+  const name = childName(app.settings);
+  return h('section', { class: 'p-card tk-alert', 'data-testid': 'guess-alert', role: 'note' },
+    h('p', {}, h('strong', {}, `Lots of quick guesses: ${pct(gs.now.rate)} of rounds in the last 7 days. `),
+      `Tapping fast until something happens no longer wins: the pictures wait for the sound and move after a wrong tap. Before each answer, have ${name} say the sound out loud first.`,
+      gs.now.chanceAcc != null ? ` Right first time is ${pct(gs.now.acc)} against ${pct(gs.now.chanceAcc)} by chance.` : ''));
+}
+
 export function trackerView(app) {
   const today = app.today();
   const roll = app.rollup || {};
@@ -406,19 +460,23 @@ export function trackerView(app) {
     return;
   }
   const series = dailySeries(app.progress, app.sessions, today, 30, roll.lessonDays);
-  const speed = speedSummary({ progress: app.progress, agg: roll.agg, days: roll.days, today });
-  const speedSeries = dailySpeed({ progress: app.progress, agg: roll.agg, days: roll.days, today, n: 30 });
+  const speed = speedSummary({ progress: app.progress, agg: roll.agg, days: roll.days, tries: roll.tries, today });
+  const speedSeries = dailySpeed({ progress: app.progress, agg: roll.agg, days: roll.days, tries: roll.tries, today, n: 30 });
+  const guess = guessDaily({ progress: app.progress, tries: roll.tries, rolledTo: roll.rolledTo, today, n: 30 });
+  const gs = guessSummary({ progress: app.progress, tries: roll.tries, rolledTo: roll.rolledTo, today });
+  const lessons = recentSessions(app.sessions, 10).map((x) => ({ ...x, guess: lessonGuessRate(app.sessions.find((y) => y.id === x.id), app.progress) }));
   const blocks = speedByBlock({ progress: app.progress, sessions: app.sessions, today, days: 14 });
   const rows = [1, 2, 3].flatMap((st) => speedRows(app.progress, st)).sort((a, b) => b.median - a.median);
   const solid = solidOverTime(app.data, app.progress, today, 30);
   page('tracker', 'Tracker', { back },
     ...storageNotices(app),
+    gs.alert ? guessAlert(app, gs) : null,
     compactPath(app),
     speedSection(app, speed, speedSeries, blocks),
-    summarySection(app, sm),
+    summarySection(app, sm, gs),
     speedTableSection(app, rows),
-    overTimeSection(app, series, solid, sm.solid[1].total),
-    sessionsSection(app, recentSessions(app.sessions, 10)),
+    overTimeSection(app, series, solid, sm.solid[1].total, guess),
+    sessionsSection(app, lessons),
     soundsSection(app, soundRows(app.data, app.progress, app.recorded(), roll.agg)),
     mixUpsSection(app, mixUps(app.progress, 8)),
     recordingsSection(app));

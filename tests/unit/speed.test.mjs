@@ -72,7 +72,7 @@ test('answer time through the lesson: by block, from rounds and from the histogr
   const start = Date.parse('2026-11-16T09:00:00Z');
   const sessions = [
     { id: 'A', d: '2026-11-16', start, end: start + 1e6, rounds: 6, blocks: [{ i: 0, stage: 1, start, end: start + 300000 }, { i: 1, stage: 2, start: start + 345000, end: start + 650000 }] },
-    { id: 'B', d: '2026-11-17', start: start + 864e5, end: start + 864e5 + 1e6, rounds: 4, blocks: [{ i: 0, stage: 1, start: start + 864e5, end: start + 864e5 + 300000, h: histOf([1000, 1100]) }, { i: 1, stage: 1, start: start + 864e5 + 340000, end: start + 864e5 + 640000 }] },
+    { id: 'B', d: '2026-11-17', start: start + 864e5, end: start + 864e5 + 1e6, rounds: 4, ft: 1, blocks: [{ i: 0, stage: 1, start: start + 864e5, end: start + 864e5 + 300000, h: histOf([1000, 1100]) }, { i: 1, stage: 1, start: start + 864e5 + 340000, end: start + 864e5 + 640000 }] },
     { id: 'old', d: '2026-11-01', start: start - 20 * 864e5, end: start - 20 * 864e5 + 1e5, rounds: 1 },
   ];
   const at = (ses, ms, rt) => ({ c: 1, d: 'x', id: `${ses}${ms}`, t: ms, ses, rt });
@@ -84,6 +84,11 @@ test('answer time through the lesson: by block, from rounds and from the histogr
   assert.deepEqual(rows.map((x) => [x.block, x.label, x.rounds]), [[0, '0–5 min', 4], [1, '5–10 min', 2]]);
   assert.ok(rows[0].median >= 1000 && rows[0].median <= 2500, `block 0 from rounds and the histogram: ${rows[0].median}`);
   assert.ok(rows[1].median >= 4000 && rows[1].median <= 5000);
+  // A lesson from before first-try-only histograms (no ft): its block histogram mixed in every
+  // right answer, so its raw rounds are used instead.
+  const mixed = sessions.map((x) => (x.id === 'B' ? { ...x, ft: undefined } : x));
+  const rows2 = speedByBlock({ progress, sessions: mixed, today: TODAY, days: 14 });
+  assert.deepEqual(rows2.map((x) => [x.block, x.rounds]), [[0, 3], [1, 2]], 'the old histogram is not used; the raw round is');
   // A session without blocks (from before lessons): 5-minute slices from its start.
   const plain = speedByBlock({ progress: { s1: { m: [at('P', start + 400000, 3000)] } }, sessions: [{ id: 'P', d: '2026-11-16', start, end: start + 5e5 }], today: TODAY });
   assert.deepEqual(plain.map((x) => [x.block, x.median]), [[1, 3000]]);

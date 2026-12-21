@@ -70,7 +70,7 @@ export function rollupOf(app) {
   const r = app.rollup || {};
   return {
     agg: r.agg || {}, rolledTo: r.rolledTo || { s1: {}, s2: {}, s3: {} }, lessonDays: r.lessonDays || {}, sessionsTo: Number(r.sessionsTo) || 0,
-    months: r.months || {}, days: r.days || {}, foldedTo: typeof r.foldedTo === 'string' ? r.foldedTo : '',
+    months: r.months || {}, days: r.days || {}, foldedTo: typeof r.foldedTo === 'string' ? r.foldedTo : '', tries: r.tries || {},
   };
 }
 
@@ -161,7 +161,7 @@ export function createSync(app, { base = 'api/', retryMs = 5000, everyMs = EVERY
     }
     const roll = {
       agg: merged.agg, rolledTo: merged.rolledTo, lessonDays: merged.lessonDays, sessionsTo: merged.sessionsTo,
-      months: merged.months, days: merged.days, foldedTo: merged.foldedTo,
+      months: merged.months, days: merged.days, foldedTo: merged.foldedTo, tries: merged.tries,
     };
     if (canon(roll) !== canon(rollupOf(app))) {
       app.rollup = roll;

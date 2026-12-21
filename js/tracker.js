@@ -9,7 +9,10 @@
 import {
   soundStatus, historyOf, introOrder, soundModes, targetEligibleIds, readinessPassedDays, HISTORY_KEEP,
 } from './logic.js';
-import { speedOk, medianWith, median, histOf, aggRows, readLessonDay } from './rollup.js';
+import {
+  speedOk, cleanHist, medianWith, median, histOf, aggRows, readLessonDay, triesRows, choicesOf, rolledOf,
+} from './rollup.js';
+import { roundGuessed } from './guess.js';
 import { abandonment } from './lesson.js';
 
 export { abandonment };
@@ -387,8 +390,13 @@ export function recordingStatus(data, recordings) {
 export const SPEED_STAGES = [1, 2, 3];
 const TREND_RATIO = 0.15;
 
-/** Raw speed-usable rounds and aggregate histograms per stage and day. */
-function speedSources(progress, agg, days = null) {
+/**
+ * Raw speed-usable rounds and aggregate histograms per stage and day. Speed counts right-first-time
+ * answers only (speedOk): never a round with a wrong tap or a guess, never a helped or interrupted
+ * one. From the aggregates: the tries rows (first tries only by construction), and older buckets only
+ * when they had no wrong taps and nothing helped, on days without a tries row for that stage.
+ */
+function speedSources(progress, agg, days = null, tries = null) {
   const raw = new Map(); // `${stage}|${day}` -> [rt]
   for (const r of allRounds(progress)) {
     if (!speedOk(r) || !isDay(r.d)) continue;
@@ -397,10 +405,12 @@ function speedSources(progress, agg, days = null) {
     raw.get(k).push(r.rt);
   }
   const hists = new Map(); // `${stage}|${day}` -> [hist]
+  const add = (k, hist) => { if (!hists.has(k)) hists.set(k, []); hists.get(k).push(hist); };
+  const withTries = new Set();
+  for (const t of triesRows(tries)) { withTries.add(`${t.stage}|${t.day}`); add(`${t.stage}|${t.day}`, t.hist); }
   for (const b of aggRows(agg, [1, 2, 3], days)) {
     const k = `${b.stage}|${b.day}`;
-    if (!hists.has(k)) hists.set(k, []);
-    hists.get(k).push(b.hist);
+    if (!withTries.has(k) && cleanHist(b)) add(k, b.hist);
   }
   return { raw, hists };
 }
@@ -424,8 +434,8 @@ export function speedTrend(now, before) {
 }
 
 /** Typical (median) answer time per stage, the last 7 days against the 7 before. */
-export function speedSummary({ progress, agg = null, days = null, today }) {
-  const src = speedSources(progress, agg, days);
+export function speedSummary({ progress, agg = null, days = null, tries = null, today }) {
+  const src = speedSources(progress, agg, days, tries);
   const out = {};
   for (const stage of SPEED_STAGES) {
     const now = medianOver(src, stage, dayRange(today, 7));
@@ -436,8 +446,8 @@ export function speedSummary({ progress, agg = null, days = null, today }) {
 }
 
 /** Daily median answer time per stage for the n days ending today: [{ d, 1, 2, 3, n: { 1, 2, 3 } }]. */
-export function dailySpeed({ progress, agg = null, days = null, today, n = 30 }) {
-  const src = speedSources(progress, agg, days);
+export function dailySpeed({ progress, agg = null, days = null, tries = null, today, n = 30 }) {
+  const src = speedSources(progress, agg, days, tries);
   return dayRange(today, n).map((d) => {
     const row = { d, n: {} };
     for (const stage of SPEED_STAGES) {
@@ -490,6 +500,9 @@ export function speedByBlock({ progress, sessions, today, days = 14 }) {
   const add = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
   const withHist = new Set();
   for (const s of list) {
+    // Only histograms of right-first-time answers (ft): older lessons' mixed in every right answer,
+    // so their raw rounds are used instead (when still kept).
+    if (!s.ft) continue;
     for (const b of s.blocks || []) {
       if (Array.isArray(b.h) && b.h.length) { add(hists, b.i, b.h); withHist.add(`${s.id}|${b.i}`); }
     }
@@ -517,3 +530,114 @@ export function speedByBlock({ progress, sessions, today, days = 14 }) {
 
 /** A histogram of a list of answer times (re-exported for the screen's tests). */
 export { histOf };
+
+/* ---------- guessing and chance ---------- */
+
+/*
+ * A child tapping without listening still gets about half of 2-choice rounds and a third of
+ * 3-choice rounds right first time. So first-try accuracy is shown against chance (weighted by the
+ * rounds actually played), and the share of rounds with a quick guess (a wrong tap within 1.5 s of
+ * the choices becoming active: js/guess.js) is shown per day and per lesson. Rounds from before
+ * guesses were recorded are estimated (roundGuessed). Sources: raw rounds, plus the tries rows of
+ * rolled-up rounds (js/rollup.js).
+ */
+
+/** Guessing above this share of rounds over the last 7 days puts a sentence at the top. */
+export const GUESS_ALERT = 0.3;
+
+const emptyTry = () => ({ checked: 0, first: 0, chance: 0, guessed: 0, known: 0, est: 0, pauses: 0 });
+
+/** Per day per stage: Map `${stage}|${day}` -> { checked, first, chance, guessed, known, est, pauses }. */
+export function tryCounts(progress, tries = null, rolledTo = null) {
+  const map = new Map();
+  const at = (k) => { if (!map.has(k)) map.set(k, emptyTry()); return map.get(k); };
+  for (const stage of [1, 2, 3]) {
+    for (const [id, hist] of Object.entries((progress && progress[`s${stage}`]) || {})) {
+      if (!Array.isArray(hist)) continue;
+      // Rounds before the kept ones (rolled up) count as earlier play: 3 choices by then.
+      let prior = rolledOf(rolledTo, `s${stage}`, id) ? 6 : 0;
+      const sorted = hist.filter((r) => r && typeof r === 'object').sort((a, b) => (Number(a.t) || 0) - (Number(b.t) || 0));
+      for (const r of sorted) {
+        if (r.p) continue;
+        const elig = prior;
+        prior++;
+        if (!isDay(r.d)) continue;
+        const x = at(`${stage}|${r.d}`);
+        x.checked += 1;
+        if (r.c) x.first += 1;
+        x.chance += 1 / choicesOf(r, stage, elig);
+        const g = roundGuessed(r);
+        if (g.known) { x.known += 1; if (g.guessed) { x.guessed += 1; if (g.est) x.est += 1; } }
+        if (r.lf) x.pauses += 1;
+      }
+    }
+  }
+  for (const t of triesRows(tries)) {
+    const x = at(`${t.stage}|${t.day}`);
+    x.checked += t.checked;
+    x.first += t.first;
+    x.chance += t.chance;
+    x.known += t.checked;
+    x.guessed += t.guessed;
+    x.est += t.est;
+    x.pauses += t.pauses;
+  }
+  return map;
+}
+
+function sumTries(map, days, stages = [1, 2, 3]) {
+  const out = emptyTry();
+  for (const d of days) {
+    for (const st of stages) {
+      const x = map.get(`${st}|${d}`);
+      if (!x) continue;
+      for (const k of Object.keys(out)) out[k] += x[k];
+    }
+  }
+  return {
+    ...out,
+    acc: out.checked ? out.first / out.checked : null,
+    chanceAcc: out.checked ? out.chance / out.checked : null,
+    rate: out.known ? out.guessed / out.known : null,
+  };
+}
+
+/**
+ * First tries against chance, and the guessing rate, per day for the n days ending today:
+ * [{ d, checked, first, acc, chanceAcc, known, guessed, rate, est, pauses }]. chanceAcc is what
+ * tapping without listening would score with the choices actually played that day (1/2 for each
+ * 2-choice round, 1/3 for each 3-choice round, averaged over the rounds).
+ */
+export function guessDaily({ progress, tries = null, rolledTo = null, today, n = 30 }) {
+  const map = tryCounts(progress, tries, rolledTo);
+  return dayRange(today, n).map((d) => ({ d, ...sumTries(map, [d]) }));
+}
+
+/** The same over the last 7 days against the 7 before, and whether to show the guessing sentence. */
+export function guessSummary({ progress, tries = null, rolledTo = null, today }) {
+  const map = tryCounts(progress, tries, rolledTo);
+  const now = sumTries(map, dayRange(today, 7));
+  const prev = sumTries(map, dayRange(addDays(today, -7), 7));
+  return { now, prev, alert: now.rate != null && now.rate > GUESS_ALERT && now.known >= 10 };
+}
+
+/**
+ * The guessing rate of one lesson: from its own counts (gk rounds with choices, guessed of them),
+ * else from its kept rounds (estimated for rounds from before guesses were recorded). null: unknown.
+ */
+export function lessonGuessRate(session, progress) {
+  if (!session) return null;
+  if (Number(session.gk) > 0) return { rate: Number(session.guessed || 0) / Number(session.gk), rounds: Number(session.gk), est: false };
+  let known = 0;
+  let guessed = 0;
+  let est = false;
+  for (const r of allRounds(progress)) {
+    if (r.ses !== session.id) continue;
+    const g = roundGuessed(r);
+    if (!g.known) continue;
+    known++;
+    if (g.guessed) guessed++;
+    if (g.est) est = true;
+  }
+  return known ? { rate: guessed / known, rounds: known, est } : null;
+}

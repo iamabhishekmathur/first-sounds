@@ -4,7 +4,7 @@
 // budget of a whole 30-minute lesson against the fake API.
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { setup, newPage, url, open, seed, holdGate, answerRound, playLesson, hist, GROUP1, FAMILY_CODE } from './helpers.mjs';
+import { setup, newPage, url, open, seed, holdGate, answerRound, playLesson, hist, waitChoices, GROUP1, FAMILY_CODE } from './helpers.mjs';
 
 let env;
 before(async () => { env = await setup(); });
@@ -49,6 +49,7 @@ const answerOpen = (page) => page.waitForFunction(() => globalThis.__fsApp.sessi
 /** On the TV: focus the right choice with Left/Right. */
 async function focusRight(page) {
   const target = await page.getAttribute('[data-screen="round"]', 'data-target');
+  await waitChoices(page);
   for (let i = 0; i < 4 && !(await page.evaluate((t) => document.activeElement.matches(`.choice[data-sound="${t}"]`), target)); i++) await page.keyboard.press('ArrowRight');
   return target;
 }
@@ -136,7 +137,7 @@ test('rt with a fake clock on the TV: D-pad moves are counted; the readiness che
   await page.waitForSelector('[data-screen="readiness"][data-phase="2"]');
   await page.evaluate(() => window.__advance(2500));
   await page.keyboard.press('Enter');
-  await page.waitForSelector('.ready-row.happy');
+  await page.waitForSelector('.ready-row.happy, .ready-row.quiet');
   const rd = await page.evaluate(() => globalThis.__fsApp.readiness.at(-1));
   assert.equal(rd.rt, 2500);
   assert.deepEqual(errors, []);
@@ -340,10 +341,15 @@ test('the Tracker: answer speed summary and chart, the per-sound table, answer t
 
 /* ---------- migration ---------- */
 
+// The old lesson is 2 days old by the real clock: lessons older than 30 days are rolled into the
+// daily aggregates on load (js/rollup.js), which would make this test depend on the date it runs.
+const OLD_START = Date.now() - 2 * 864e5;
+const OLD_DAY = new Date(OLD_START).toISOString().slice(0, 10);
+
 test('migration: an old local store and an old server doc load without loss; old rounds keep their status', async () => {
   const days = ['2026-11-08', '2026-11-08', '2026-11-08', '2026-11-09', '2026-11-09', '2026-11-09'];
   const oldRounds = (p) => days.map((d, i) => ({ c: 1, d, id: `${p}${i}`, t: Date.parse(`${d}T09:00:00Z`) + i }));
-  const oldDoc = { settings: { speakWords: false, roundsPerSession: 20 }, settingsAt: 30, progress: { s1: { s: oldRounds('S') }, s2: {} }, resetAt: 0, readiness: [], sessions: [{ id: 'old', d: '2026-11-09', start: Date.parse('2026-11-09T09:00:00Z'), end: Date.parse('2026-11-09T09:04:00Z'), stages: [1], rounds: 20, correct: 19 }] };
+  const oldDoc = { settings: { speakWords: false, roundsPerSession: 20 }, settingsAt: 30, progress: { s1: { s: oldRounds('S') }, s2: {} }, resetAt: 0, readiness: [], sessions: [{ id: 'old', d: OLD_DAY, start: OLD_START, end: OLD_START + 240000, stages: [1], rounds: 20, correct: 19 }] };
   await env.api.backend.put('state/push/0000000000001-old.json', Buffer.from(JSON.stringify(oldDoc)), 'application/json');
   const d = await newPage(env);
   const href = url(env, { seed: 2, today: TODAY, syncRetry: 300 });

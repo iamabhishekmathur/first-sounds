@@ -42,21 +42,37 @@ test('a full stage 1 session, with a wrong-then-right round, ends calmly', async
   const target = await page.getAttribute('[data-screen="round"]', 'data-target');
   await page.waitForFunction((t) => globalThis.__fsLog.some((e) => e.type === 'sound' && e.id === t), target);
 
-  // Wrong tap: wiggle + target replays, nothing else.
+  // The choices wait for the first play of the sound: a tap meanwhile does nothing.
+  await page.waitForSelector('[data-screen="round"][data-ready="1"]:not([data-listen])');
+
+  // Wrong tap: wiggle + target replays, a cool-down with a small ear, the choices reshuffle. Never a glow.
   await page.evaluate(() => { globalThis.__fsLog.length = 0; });
   const wrong = page.locator(`.choice:not([data-sound="${target}"])`).first();
   await wrong.tap();
   assert.match(await wrong.getAttribute('class'), /wiggle/);
+  assert.equal(await page.getAttribute('[data-screen="round"]', 'data-listen'), 'cool', 'a cool-down after a wrong tap');
   await page.waitForFunction((t) => globalThis.__fsLog.some((e) => e.type === 'sound' && e.id === t), target);
+  await page.waitForFunction(() => document.querySelector('[data-screen="round"]').dataset.shuffles === '1');
   assert.equal(await page.locator('.glow').count(), 0, 'no glow after one wrong tap');
   assert.ok(!(await log(page)).some((e) => e.type === 'tone'), 'no buzz or tone for a wrong tap');
+  // A tap during the cool-down is ignored and not recorded as wrong (force: the choices are
+  // aria-disabled meanwhile, which Playwright would otherwise wait out).
+  await page.locator(`.choice[data-sound="${target}"]`).tap({ force: true });
+  await page.locator(`.choice:not([data-sound="${target}"])`).first().tap({ force: true });
+  assert.equal(await page.getAttribute('[data-screen="round"]', 'data-wrongs'), '1');
+  assert.equal(await screen(page), 'round');
+  assert.equal(await page.locator('.round.resolved').count(), 0, 'the right answer during the cool-down does not answer');
 
-  // Second wrong tap: the correct picture glows; the round waits for it.
-  await wrong.tap();
-  await page.waitForSelector(`.choice.glow[data-sound="${target}"]`);
+  // Second wrong tap (once the choices are back): still no glow; the round waits for the answer.
+  await page.waitForSelector('[data-screen="round"]:not([data-listen])');
+  await page.locator(`.choice:not([data-sound="${target}"])`).first().tap();
+  assert.equal(await page.getAttribute('[data-screen="round"]', 'data-wrongs'), '2');
+  await page.waitForFunction(() => document.querySelector('[data-screen="round"]').dataset.shuffles === '2');
+  assert.equal(await page.locator('.glow').count(), 0, 'nothing ever glows');
   assert.equal(await screen(page), 'round');
 
   // Big replay button replays the sound at any time.
+  await page.waitForSelector('[data-screen="round"]:not([data-listen])');
   await page.evaluate(() => { globalThis.__fsLog.length = 0; });
   await page.tap('[data-testid="replay"]');
   await page.waitForFunction((t) => globalThis.__fsLog.some((e) => e.type === 'sound' && e.id === t), target);
@@ -65,18 +81,23 @@ test('a full stage 1 session, with a wrong-then-right round, ends calmly', async
   await page.locator('[data-testid="say-word"]').first().tap();
   assert.equal(await screen(page), 'round');
 
+  // Right after wrong taps: the quiet check, no happy tone and no dance.
+  await page.waitForSelector('[data-screen="round"]:not([data-listen])');
+  await page.evaluate(() => { globalThis.__fsLog.length = 0; });
   await page.tap(`.choice[data-sound="${target}"]`);
-  await page.waitForSelector('.choice.happy');
-  assert.ok((await log(page)).some((e) => e.type === 'tone'), 'soft tone on success');
-  assert.equal(await barPct(page), 10, 'the lesson bar moves on a round (1 of 10)');
+  await page.waitForSelector('.choice.quiet [data-testid="quiet-check"]');
+  assert.equal(await page.locator('.choice.happy').count(), 0, 'no big celebration for a late answer');
+  assert.ok(!(await log(page)).some((e) => e.type === 'tone'), 'no tone for a late answer');
+  await page.waitForFunction(() => Number(document.querySelector('[data-testid="lesson-bar"]').getAttribute('aria-valuenow')) === 10, null, { timeout: 4000 });
   // After the round resolves, tapping a picture says its word.
-  await page.locator('.choice:not(.happy)').first().tap();
+  await page.locator('.choice:not(.quiet)').first().tap();
   await page.waitForFunction(() => !document.querySelector('.round.resolved'));
 
   // Rounds 2-10 answered first time (the lesson's one block is 10 rounds here).
   for (let i = 2; i <= 10; i++) {
     const info = await answerRound(page);
     assert.ok(info, `round ${i} shown`);
+    if (i === 2) assert.ok((await log(page)).some((e) => e.type === 'tone' && e.kind === 'happy'), 'right first time: the happy tone');
     assert.equal(info.stage, '1');
     assert.ok(GROUP1.includes(info.target));
   }
@@ -215,10 +236,13 @@ test('readiness check: bonus round once group 1 is solid in stage 2, at most onc
   const ask = await page.getAttribute('[data-screen="readiness"]', 'data-ask');
   const askedWord = (await page.textContent('.prompt')).match(/Which one is (\w+)\?/)[1];
   assert.equal(await page.getAttribute(`.ready-row[data-order="${ask}"]`, 'aria-label'), askedWord);
-  // The child picks the WRONG order: the response is the same gentle one.
+  // The child picks the WRONG order: a quiet check, no happy tone and no failure state.
   const other = ask === 'ab' ? 'ba' : 'ab';
+  await page.evaluate(() => { globalThis.__fsLog.length = 0; });
   await page.tap(`.ready-row[data-order="${other}"]`);
-  await page.waitForSelector('.ready-row.happy');
+  await page.waitForSelector('.ready-row.quiet [data-testid="quiet-check"]');
+  assert.equal(await page.locator('.ready-row.happy').count(), 0);
+  assert.ok(!(await log(page)).some((e) => e.type === 'tone'), 'no tone for a wrong pick');
   await page.waitForSelector('[data-screen="round"], [data-screen="done"]');
   let st = await storedState(page);
   assert.equal(st.readiness.length, 4);

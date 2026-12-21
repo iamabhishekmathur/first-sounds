@@ -20,6 +20,18 @@
 // doc.months = { 'YYYY-MM': { s1: { [item]: bucket }, ... } }   per item per month
 // doc.days   = { 'YYYY-MM-DD': { s1: bucket, s2: bucket, s3: bucket } }   per day per stage (all items)
 // doc.foldedTo = 'YYYY-MM-DD'   the last day folded (agg keeps only later days)
+// doc.tries  = { 'YYYY-MM-DD' | 'YYYY-MM': { s1: tries, s2: tries, s3: tries } }   per day per stage
+//   (folded into the month with the buckets, so days up to foldedTo have none), from the version
+//   that stopped rewarding guesses on (older roll-ups have none):
+//   tries = [n, checked, first, guessed, guesses, chance, pauses, est, h0, c0, c1, ...]
+//     checked: rounds with a right or wrong answer; first: right first time; guessed: rounds with a
+//     quick guess (est of them estimated, for rounds from before guesses were recorded: see
+//     js/guess.js roundGuessed); guesses: quick-guess taps; chance: the sum of 1 / choices over the
+//     checked rounds, x1000 (first-try accuracy by chance is chance / 1000 / checked); pauses:
+//     listen-first pauses; then a histogram of first-try answer times like a bucket's.
+//   Speed medians use only right-first-time, unhelped, uninterrupted answers. Older aggregate
+//   buckets mixed every right answer in, so their histogram is used only when the bucket had no
+//   wrong taps and nothing helped, and only on days without a tries row for that stage.
 // Folding takes whole days, oldest first, so it is a prefix in the same way, and merges the same way.
 //
 // Never counting a round twice. A round is in exactly one place: raw (t > rolledTo of its item) or
@@ -34,6 +46,7 @@
 // an undercount, never a double count). Sessions are rolled the same way, by start time.
 
 import { isGoodRound, isInterrupted, isEligible, quickMs, quickKind, HISTORY_KEEP, WORD_HISTORY_KEEP } from './logic.js';
+import { roundGuessed } from './guess.js';
 
 /** Upper edges (ms) of the answer-time bins: 15 bins, narrower where answers usually are. */
 export const RT_BINS = [1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000, 15000, 20000, 30000, 60000];
@@ -43,7 +56,10 @@ export const SESSION_DAYS = 30;
 /** Per-item daily buckets are kept this many days (like raw lessons), then folded into months and day totals. */
 export const FOLD_DAYS = 30;
 const STAGES = ['s1', 's2', 's3'];
+/** Hear it and See it offer 3 choices once a sound has this many eligible rounds (js/logic.js THREE_CHOICES_AFTER). */
+const THREE_AFTER = 6;
 const BUCKET_HEAD = 5;
+const TRIES_HEAD = 8;
 const LESSON_FIELDS = 11;
 
 const num = (x) => (Number.isFinite(Number(x)) ? Number(x) : 0);
@@ -138,8 +154,15 @@ export function writeBucket({ n, good, replays, helped, wrong, hist }) {
   return out;
 }
 
-/** A speed-usable answer time: present, not interrupted, not a practised round. */
-export const speedOk = (r) => isEligible(r) && typeof r.rt === 'number' && !isInterrupted(r);
+/**
+ * A speed-usable answer time: right first time, not helped, not interrupted, not a practised round.
+ * Rounds with a wrong tap (a guess, or a real mistake) never count, so guessing can never make
+ * answers look faster.
+ */
+export const speedOk = (r) => isEligible(r) && r.c === 1 && !r.helped && typeof r.rt === 'number' && !isInterrupted(r);
+
+/** Is an older aggregate bucket's histogram first-try only? (No wrong taps and nothing helped in it.) */
+export const cleanHist = (b) => b.wrong === 0 && b.helped === 0;
 
 /** Two buckets added (disjoint rounds). */
 export function addBuckets(a, b) {
@@ -157,6 +180,76 @@ function addRound(bucket, r, quick) {
   x.wrong += Array.isArray(r.wrong) ? r.wrong.length : 0;
   if (speedOk(r)) x.hist[binOf(r.rt)] += 1;
   return writeBucket(x);
+}
+
+/* ---------- tries: first tries, guesses and chance per day per stage ---------- */
+
+/** { n, checked, first, guessed, guesses, chance (sum of 1/choices), pauses, est, hist } */
+export function readTries(b) {
+  const a = Array.isArray(b) ? b : [];
+  const hist = new Array(RT_BINS.length).fill(0);
+  if (a.length > TRIES_HEAD) {
+    const start = num(a[TRIES_HEAD]);
+    for (let i = TRIES_HEAD + 1; i < a.length; i++) {
+      const k = start + i - TRIES_HEAD - 1;
+      if (k >= 0 && k < hist.length) hist[k] = num(a[i]);
+    }
+  }
+  return {
+    n: num(a[0]), checked: num(a[1]), first: num(a[2]), guessed: num(a[3]), guesses: num(a[4]),
+    chance: num(a[5]) / 1000, pauses: num(a[6]), est: num(a[7]), hist,
+  };
+}
+
+/** Two tries rows added (disjoint rounds). */
+export function addTriesRows(a, b) {
+  const x = readTries(a);
+  const y = readTries(b);
+  const out = {};
+  for (const k of ['n', 'checked', 'first', 'guessed', 'guesses', 'chance', 'pauses', 'est']) out[k] = x[k] + y[k];
+  out.hist = histAdd(x.hist, y.hist);
+  return writeTries(out);
+}
+
+export function writeTries(x) {
+  const out = [x.n, x.checked, x.first, x.guessed, x.guesses, num(x.chance) * 1000, x.pauses, x.est].map((v) => Math.max(0, Math.round(num(v))));
+  const h = x.hist || [];
+  const first = h.findIndex((c) => c > 0);
+  if (first >= 0) {
+    let last = h.length - 1;
+    while (last > first && !h[last]) last--;
+    out.push(first, ...h.slice(first, last + 1));
+  }
+  return out;
+}
+
+/**
+ * The number of choices a round had: `nc` when recorded; for older rounds 2 in Read it, and in Hear
+ * it and See it 2 or 3 as the rules gave then (prior: the eligible rounds of the item before this
+ * one; 3 from THREE_CHOICES_AFTER on), at least the distinct wrong taps + 1.
+ */
+export function choicesOf(r, stage, prior = 0) {
+  if (Number(r && r.nc) >= 2) return Math.min(6, Number(r.nc));
+  if (Number(stage) === 3) return 2;
+  const distinct = new Set((Array.isArray(r && r.wrong) ? r.wrong : []).map((t) => (t && (t.w || t.g)) || '')).size;
+  return Math.max(prior >= THREE_AFTER ? 3 : 2, Math.min(3, distinct + 1));
+}
+
+/** One round added to a tries row. prior: see choicesOf. */
+export function addTry(row, r, stage, prior = 0) {
+  const x = readTries(row);
+  x.n += 1;
+  if (isEligible(r)) {
+    x.checked += 1;
+    if (r.c) x.first += 1;
+    x.chance += 1 / choicesOf(r, stage, prior);
+    const g = roundGuessed(r);
+    if (g.guessed) { x.guessed += 1; if (g.est) x.est += 1; }
+    x.guesses += Number(r.guesses) > 0 ? Number(r.guesses) : g.guessed && g.est ? 1 : 0;
+    if (r.lf) x.pauses += 1;
+  }
+  if (speedOk(r)) x.hist[binOf(r.rt)] += 1;
+  return writeTries(x);
 }
 
 const lessonOf = (b) => Array.from({ length: LESSON_FIELDS }, (_, i) => num(Array.isArray(b) ? b[i] : 0));
@@ -229,6 +322,9 @@ export function mergeDays(a, b) {
   return out;
 }
 
+/** Tries rows: { day: { s1: tries, ... } }, per key the row with more rounds (never a sum). */
+export const mergeTries = (a, b) => mergeDays(a, b);
+
 export function mergeRolledTo(a, b) {
   const out = {};
   for (const st of STAGES) {
@@ -264,6 +360,7 @@ export function rollUp(doc, { shared, now, keep = ROLL_KEEP, keepWords = WORD_HI
   const agg = JSON.parse(JSON.stringify(doc.agg || {}));
   const months = JSON.parse(JSON.stringify(doc.months || {}));
   const days = JSON.parse(JSON.stringify(doc.days || {}));
+  const tries = JSON.parse(JSON.stringify(doc.tries || {}));
   let foldedTo = typeof doc.foldedTo === 'string' ? doc.foldedTo : '';
   const rolledTo = mergeRolledTo(doc.rolledTo, {});
   const sharedIds = (st, id) => new Set(((shared && shared.progress && shared.progress[st] && shared.progress[st][id]) || []).map((r) => r && r.id));
@@ -279,7 +376,12 @@ export function rollUp(doc, { shared, now, keep = ROLL_KEEP, keepWords = WORD_HI
       const over = Math.max(0, list.length - (st === 's3' ? keepWords : keep));
       let k = 0;
       while (k < over && num(list[k].t) < now - minAgeMs && inShared.has(list[k].id) && typeof list[k].d === 'string') k++;
+      let prior = wm ? THREE_AFTER : 0; // eligible rounds of the item before this one (for the choices it had)
       for (const r of list.slice(0, k)) {
+        // First tries, guesses and chance per day per stage (a day already folded: its month).
+        const td = (tries[foldedTo && r.d <= foldedTo ? r.d.slice(0, 7) : r.d] ||= {});
+        td[st] = addTry(td[st], r, Number(st.slice(1)), prior);
+        if (isEligible(r)) prior++;
         if (foldedTo && r.d <= foldedTo) {
           // A rarely played item: its round is from a day already folded, so it goes straight into
           // the month and the day's totals.
@@ -314,7 +416,7 @@ export function rollUp(doc, { shared, now, keep = ROLL_KEEP, keepWords = WORD_HI
   let folded = 0;
   for (const day of Object.keys(agg).sort()) {
     if (day >= before) break;
-    if (foldedTo && day <= foldedTo) { delete agg[day]; continue; }
+    if (foldedTo && day <= foldedTo) { delete agg[day]; delete tries[day]; continue; }
     const month = day.slice(0, 7);
     for (const st of STAGES) {
       for (const [id, b] of Object.entries((agg[day] && agg[day][st]) || {})) {
@@ -325,10 +427,16 @@ export function rollUp(doc, { shared, now, keep = ROLL_KEEP, keepWords = WORD_HI
       }
     }
     delete agg[day];
+    // The day's tries rows go into the month's (per stage), like the buckets.
+    if (tries[day]) {
+      const tm = (tries[month] ||= {});
+      for (const [st, row] of Object.entries(tries[day])) tm[st] = tm[st] ? addTriesRows(tm[st], row) : row;
+      delete tries[day];
+    }
     foldedTo = day;
     folded++;
   }
-  return { doc: { ...doc, progress, agg, rolledTo, sessions: ses.slice(j), lessonDays, sessionsTo, months, days, foldedTo }, rolled, sessions: j, folded };
+  return { doc: { ...doc, progress, agg, rolledTo, sessions: ses.slice(j), lessonDays, sessionsTo, months, days, foldedTo, tries }, rolled, sessions: j, folded };
 }
 
 /* ---------- reading aggregates (for the Tracker) ---------- */
@@ -394,6 +502,33 @@ export function cleanDays(input) {
       if (v && v.length >= BUCKET_HEAD) o[st] = v;
     }
     if (Object.keys(o).length) out[day] = o;
+  }
+  return out;
+}
+
+/** Tries rows: { day: { s1: tries, ... } } (see the top of this file). */
+export function cleanTries(input) {
+  const out = {};
+  if (!input || typeof input !== 'object') return out;
+  for (const day of Object.keys(input).filter((d) => DAY.test(d) || /^\d{4}-\d{2}$/.test(d)).sort().slice(-MAX_AGG_DAYS)) {
+    const d = input[day];
+    if (!d || typeof d !== 'object') continue;
+    const o = {};
+    for (const st of STAGES) {
+      const v = cleanInts(d[st], TRIES_HEAD + 1 + RT_BINS.length);
+      if (v && v.length >= TRIES_HEAD) o[st] = v;
+    }
+    if (Object.keys(o).length) out[day] = o;
+  }
+  return out;
+}
+
+/** Every daily tries row as { day, stage, ...readTries } (optionally only some stages; months left out). */
+export function triesRows(tries, stages = [1, 2, 3]) {
+  const out = [];
+  for (const [day, d] of Object.entries(tries || {})) {
+    if (!DAY.test(day)) continue;
+    for (const stage of stages) if (d && d[`s${stage}`]) out.push({ day, stage, ...readTries(d[`s${stage}`]) });
   }
   return out;
 }

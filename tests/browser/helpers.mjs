@@ -118,6 +118,17 @@ export function hist(days, correct = true) {
 
 export const GROUP1 = ['m', 's', 'a', 't'];
 
+/**
+ * Waits until the round's choices can be answered: the first play of the target sound has ended
+ * (data-ready) and no sound or cool-down holds them (data-listen) and no listen-first pause is on.
+ */
+export async function waitChoices(page, timeout = 10000) {
+  await page.waitForFunction(() => {
+    const el = document.querySelector('[data-screen="round"]');
+    return !el || (el.dataset.ready === '1' && !el.dataset.listen && !el.dataset.pause);
+  }, null, { timeout });
+}
+
 /** Answer the current round correctly and wait for the next screen. Returns round info. */
 export async function answerRound(page, { wrongFirst = 0 } = {}) {
   const info = await page.evaluate(() => {
@@ -126,9 +137,11 @@ export async function answerRound(page, { wrongFirst = 0 } = {}) {
   });
   if (!info) return null;
   const sel = '.choice:not(.happy)';
+  await waitChoices(page);
   for (let i = 0; i < wrongFirst; i++) {
     await page.locator(`${sel}:not([data-sound="${info.target}"])`).first().tap();
     await page.waitForTimeout(150);
+    await waitChoices(page);
   }
   info.choices = await page.$$eval('.choice', (els) => els.map((e) => ({ sound: e.dataset.sound, word: e.dataset.word, text: e.textContent })));
   await page.locator(`.choice[data-sound="${info.target}"]`).tap();
@@ -180,6 +193,9 @@ export async function readRound(page) {
   await page.waitForSelector('[data-testid="say-fast"]:not([hidden])', { timeout: 6000 });
   await page.locator('[data-testid="say-fast"]').click();
   await page.waitForSelector('.read-choices:not([hidden]) .choice, [data-screen="round"][data-phase="done"]', { timeout: 6000 });
-  if (await page.locator('.read-choices:not([hidden]) .choice').count()) await page.locator('.read-choices .choice[data-correct="1"]').click();
+  if (await page.locator('.read-choices:not([hidden]) .choice').count()) {
+    await waitChoices(page);
+    await page.locator('.read-choices .choice[data-correct="1"]').click();
+  }
   await page.waitForFunction(() => !document.querySelector('.round.resolved, [data-phase="done"]'), null, { timeout: 8000 });
 }

@@ -3,7 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
-import { setup, newPage, url, open, seed, hist, GROUP1 } from './helpers.mjs';
+import { setup, newPage, url, open, seed, hist, waitChoices, GROUP1 } from './helpers.mjs';
 import { MODES_FIXTURE, realisticHistory, seedTracker } from './trackerdata.mjs';
 
 const OUT = new URL('../../screenshots/', import.meta.url).pathname;
@@ -32,6 +32,7 @@ async function tvWith(state, params, viewport = FULL_HD) {
 
 /** Answers the current round with the remote (Left/Right to the target, then OK). */
 async function answer(page) {
+  await waitChoices(page);
   const target = await page.getAttribute('[data-screen="round"]', 'data-target');
   for (let i = 0; i < 6; i++) {
     const at = await page.evaluate((t) => {
@@ -60,6 +61,7 @@ test('TV screenshots (1920x1080, keyboard only)', async () => {
   await shot(page, 'tv-03-home');
   await page.keyboard.press('Enter');
   await page.waitForSelector('[data-screen="round"]');
+  await waitChoices(page);
   await shot(page, 'tv-04-hear-it-focus');
   await page.keyboard.press('ArrowDown');
   await shot(page, 'tv-05-hear-it-speaker-focus');
@@ -67,9 +69,10 @@ test('TV screenshots (1920x1080, keyboard only)', async () => {
   await page.keyboard.press('ArrowRight');
   const target = await page.getAttribute('[data-screen="round"]', 'data-target');
   if (await page.evaluate((t) => document.activeElement.matches(`.choice[data-sound="${t}"]`), target)) await page.keyboard.press('ArrowLeft');
-  await page.keyboard.press('Enter'); // wrong
-  await page.keyboard.press('Enter'); // wrong again: the right picture glows
-  await shot(page, 'tv-06-hear-it-glow-after-two-wrong');
+  await page.keyboard.press('Enter'); // wrong: a cool-down with the ear, the pictures change places
+  await page.waitForFunction(() => document.querySelector('[data-screen="round"]').dataset.shuffles === '1');
+  await page.waitForTimeout(150);
+  await shot(page, 'tv-06-hear-it-cool-down-after-a-wrong-choice');
   await answer(page);
   for (let i = 0; i < 6 && await screen(page) === 'round'; i++) await answer(page);
   await page.waitForSelector('[data-testid="play-again"]', { timeout: 6000 });

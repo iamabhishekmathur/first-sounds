@@ -101,7 +101,7 @@ const app = {
     this.sessions = live ? [...r.doc.sessions.filter((x) => x.id !== live.record.id), ...this.sessions.filter((x) => x.id === live.record.id)] : r.doc.sessions;
     this.rollup = {
       agg: r.doc.agg, rolledTo: r.doc.rolledTo, lessonDays: r.doc.lessonDays, sessionsTo: r.doc.sessionsTo,
-      months: r.doc.months, days: r.doc.days, foldedTo: r.doc.foldedTo,
+      months: r.doc.months, days: r.doc.days, foldedTo: r.doc.foldedTo, tries: r.doc.tries,
     };
     for (const k of ['progress', 'sessions', 'rollup']) this.store.setKV(k, this[k]).catch((e) => { this.saveError = e.message || String(e); });
     this.sync?.changed('rollup');

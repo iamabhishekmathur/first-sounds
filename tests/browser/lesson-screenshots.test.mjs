@@ -5,7 +5,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
-import { setup, newPage, url, open, seed, answerRound, holdGate, GROUP1 } from './helpers.mjs';
+import { setup, newPage, url, open, seed, answerRound, holdGate, waitChoices, GROUP1 } from './helpers.mjs';
 
 const OUT = new URL('../../screenshots/', import.meta.url).pathname;
 mkdirSync(OUT, { recursive: true });
@@ -60,6 +60,7 @@ for (const [name, ctx] of [['iPad landscape', IPAD], ['TV 1920x1080', TV]]) {
     if (!tv) { await answerRound(page); return; }
     await page.waitForSelector('[data-screen="round"]:not(.resolved)');
     const target = await page.getAttribute('[data-screen="round"]', 'data-target');
+    await waitChoices(page);
     for (let i = 0; i < 4 && !(await page.evaluate((x) => document.activeElement.matches(`.choice[data-sound="${x}"]`), target)); i++) await page.keyboard.press('ArrowRight');
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => !document.querySelector('.round.resolved'), null, { timeout: 6000 });
@@ -80,6 +81,7 @@ for (const [name, ctx] of [['iPad landscape', IPAD], ['TV 1920x1080', TV]]) {
     await page.waitForSelector('[data-screen="round"]:not(.resolved)');
     const target = await page.getAttribute('[data-screen="round"]', 'data-target');
     if (tv) {
+      await waitChoices(page);
       for (let i = 0; i < 4 && !(await page.evaluate((x) => document.activeElement.matches(`.choice[data-sound="${x}"]`), target)); i++) await page.keyboard.press('ArrowRight');
       await page.keyboard.press('Enter');
     } else await page.tap(`.choice[data-sound="${target}"]`);

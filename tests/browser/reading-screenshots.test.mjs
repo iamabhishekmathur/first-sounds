@@ -4,7 +4,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
-import { setup, newPage, url, open, seed, hist, answerRound, GROUP1 } from './helpers.mjs';
+import { setup, newPage, url, open, seed, hist, answerRound, waitChoices, GROUP1 } from './helpers.mjs';
 
 const OUT = new URL('../../screenshots/', import.meta.url).pathname;
 mkdirSync(OUT, { recursive: true });
@@ -35,6 +35,7 @@ async function untilReading(page, tv) {
     if (await page.getAttribute('[data-screen="round"]', 'data-stage') === '3') return true;
     if (!tv) { await answerRound(page); continue; }
     const target = await page.getAttribute('[data-screen="round"]', 'data-target');
+    await waitChoices(page);
     for (let k = 0; k < 4 && !(await page.evaluate((t) => document.activeElement.matches(`.choice[data-sound="${t}"]`), target)); k++) await page.keyboard.press('ArrowRight');
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => !document.querySelector('.round.resolved'), null, { timeout: 6000 });

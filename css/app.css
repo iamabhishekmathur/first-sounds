@@ -8,7 +8,6 @@
   --accent: #e0662c;
   --accent-ink: #ffffff;
   --accent-soft: #fde1c8;
-  --glow: #ffc53d;
   --good: #2f7d4f;
   --good-soft: #e1f2e6;
   --warn-soft: #fff0c7;
@@ -295,11 +294,39 @@ html.tv .stop-hint { display: none; }
 
 .choice.wiggle { animation: wiggle 0.5s ease-in-out; }
 @keyframes wiggle { 20% { transform: rotate(-4deg); } 40% { transform: rotate(4deg); } 60% { transform: rotate(-3deg); } 80% { transform: rotate(2deg); } }
-.choice.glow { border-color: var(--glow); box-shadow: 0 0 0 10px rgba(255, 197, 61, 0.45), 0 10px 0 var(--line); animation: glow 1.4s ease-in-out infinite; }
-@keyframes glow { 50% { box-shadow: 0 0 0 22px rgba(255, 197, 61, 0.25), 0 10px 0 var(--line); } }
+/* Listening first (js/listen.js): inert while the sound plays; after a wrong tap a cool-down dims the
+   choices a little with a small ear, and they change places with a gentle slide. No answer glows. */
+.choices { position: relative; }
+.listen-ear {
+  position: absolute; left: 50%; top: -18px; transform: translate(-50%, -100%);
+  font: 44px/1 var(--emoji-font); padding: 8px 12px; border-radius: 999px;
+  background: var(--card); box-shadow: 0 4px 0 var(--line);
+  opacity: 0; transition: opacity 0.3s; pointer-events: none;
+}
+.round[data-listen="cool"] .listen-ear { opacity: 1; }
+.round[data-listen="cool"] .choice { opacity: 0.72; filter: saturate(0.7); }
+.choice { transition: transform 0.2s, opacity 0.3s, filter 0.3s; }
+.choice.shuffling { transition: transform 0.45s ease-in-out, opacity 0.3s, filter 0.3s; animation: lift 0.45s ease-in-out; }
+@keyframes lift { 50% { scale: 1.05; } }
 .choice.happy, .ready-row.happy { border-color: var(--good); animation: happy 0.7s ease-out; }
+/* Right after a wrong tap: a quiet check, no dance and no tone. */
+.choice.quiet, .ready-row.quiet { border-color: #b9c9bd; }
+.quiet-check {
+  position: absolute; left: -12px; top: -12px; width: 52px; height: 52px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  background: #e9f1eb; color: #4d7a5a; font: 700 30px/1 system-ui, sans-serif; box-shadow: 0 3px 0 var(--line);
+}
+.ready-row { position: relative; }
+.round.resolved .choice:not(.happy):not(.quiet) { opacity: 0.55; }
+/* The listen-first pause: a calm big ear while the sound plays twice; the choices come back after. */
+.play-area { position: relative; }
+.play-area.lf > .lead, .play-area.lf > .choices { opacity: 0; transition: opacity 0.4s; }
+.play-area > .lead, .play-area > .choices { transition: opacity 0.4s; }
+.listen-first { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; }
+.lf-ear { font: min(34vmin, 260px)/1 var(--emoji-font); animation: breathe 2.4s ease-in-out infinite; }
+.lf-hint { font-size: 18px; }
+.round[data-pause] .grownup-hint:not(.lf-hint) { display: none; }
 @keyframes happy { 30% { transform: scale(1.12) rotate(-3deg); } 60% { transform: scale(0.97) rotate(2deg); } 100% { transform: scale(1); } }
-.round.resolved .choice:not(.happy) { opacity: 0.55; }
 
 /* readiness */
 .ready-area, .ready-rows { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 28px; }
@@ -466,7 +493,7 @@ html.tv .stop-hint { display: none; }
   .break-pic { animation: none; }
   .helped-mark { animation: none; }
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
-  .choice.glow { box-shadow: 0 0 0 14px rgba(255, 197, 61, 0.55), 0 10px 0 var(--line); }
+  .choice.shuffling { animation: none; }
   .gate.holding .gate-ring circle { animation-duration: var(--hold, 2000ms) !important; }
 }
 
@@ -507,6 +534,17 @@ html.tv .stop-hint { display: none; }
 .tk-step { fill: none; stroke-width: 2.5; stroke-linejoin: round; }
 .tk-step.s1 { stroke: var(--chart-1); }
 .tk-step.s2 { stroke: var(--chart-2); stroke-dasharray: 6 4; }
+/* Chance (tapping without listening) and quick guesses. */
+.tk-chance { fill: none; stroke: #6b5d55; stroke-width: 2; stroke-dasharray: 5 4; }
+.tk-chance-band { fill: rgba(122, 99, 85, 0.1); }
+.tk-chance-label { font-size: 12px; }
+.tk-guess-bar { fill: #c9a227; }
+.tk-guess-bar.high { fill: #b5651d; }
+.tk-limit { stroke: #6b5d55; stroke-width: 1.5; stroke-dasharray: 3 3; }
+.tk-key.acc { border-top: 3px solid var(--chart-2); }
+.tk-key.chance { border-top: 3px dashed #6b5d55; margin-left: 12px; }
+.tk-alert { background: var(--warn-soft); }
+.tk-alert p { margin: 0; }
 .tk-hit { fill: transparent; }
 .tk-hit:hover { fill: rgba(122, 99, 85, 0.08); }
 .tk-legend { margin: 0 0 4px; font-size: 14px; color: var(--muted); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -741,7 +779,10 @@ html.tv .choices.n3 .choice .emoji { font-size: 20vh; }
 html.tv .choice .letter { font-size: 29vh; }
 html.tv .choices.n3 .choice .letter { font-size: 22vh; }
 html.tv .speaker { width: 10vh; height: 10vh; padding: 2.3vh; right: -1.6vh; bottom: -1.6vh; box-shadow: 0 0.5vh 0 var(--line); }
-html.tv .choice.glow { box-shadow: 0 0 0 1.4vh rgba(255, 197, 61, 0.5), 0 1.2vh 0 var(--line); }
+html.tv .listen-ear { font-size: 5.5vh; top: -3.6vh; padding: 0.8vh 1.4vh; z-index: 2; }
+html.tv .quiet-check { width: 7vh; height: 7vh; font-size: 4vh; left: -1.6vh; top: -1.6vh; }
+html.tv .lf-ear { font-size: 36vh; }
+html.tv .lf-hint { font-size: 2.6vh; }
 
 html.tv .ready-area { gap: 4vh; }
 html.tv .ready-rows { gap: 6vh; }

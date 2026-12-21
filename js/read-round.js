@@ -12,6 +12,8 @@ import { newId, MAX_WRONG_TAPS } from './syncdoc.js';
 import { TV } from './tv.js';
 import { createRoundTimer, timingFields } from './timing.js';
 import { attachHelpHold, showHelped } from './help.js';
+import { coolDownMs, isQuickGuess } from './guess.js';
+import { createListenGate, quietCheck } from './listen.js';
 
 const RESOLVE_DELAY = 2200;
 const log = (entry) => { if (globalThis.__fsLog) globalThis.__fsLog.push({ ...entry, t: Date.now() }); };
@@ -21,7 +23,10 @@ export const READ_PROMPT = TV
   : 'Slide under the word together and stretch the sounds. Then say it fast!';
 
 /**
- * ctx: { alive(), topbar(), noteRound(firstTry, t, practised), next() } from js/game.js.
+ * ctx: { alive(), topbar(), noteRound(firstTry, t, practised, info), next(), rng() } from js/game.js.
+ * The picture check works like the other stages (js/guess.js): the pictures are inert while the
+ * stretched word plays, a wrong pick replays it with a cool-down and reshuffles the pictures, and
+ * only a right first pick gets the happy response.
  * plan: { word: entry with id, choices: [2] | null } from planReading.
  */
 export function renderReading(app, s, plan, ctx) {
@@ -32,6 +37,7 @@ export function renderReading(app, s, plan, ctx) {
   const n = entry.graphemes.length;
   let phase = 'ready'; // ready | blending | blended | fast | check | done
   let wrongs = 0;
+  let guesses = 0;
   const wrongTaps = [];
   let resolved = false;
   // Answer time: from when the pictures appear (after the stretched word and the fast version) to
@@ -73,6 +79,7 @@ export function renderReading(app, s, plan, ctx) {
     class: 'screen child round reading', 'data-screen': 'round', 'data-stage': String(READ_STAGE), 'data-mode': 'read',
     'data-target': entry.id, 'data-word': entry.word, 'data-check': check ? '1' : '0', 'data-phase': phase,
   }, ctx.topbar(), h('div', { class: 'read-area' }, word, next), h('div', { class: 'prompt-area' }, promptEl, ctx.hint ? ctx.hint() : null));
+  if (plan.again) screen.dataset.again = '1';
 
   const setPhase = (p) => { phase = p; screen.dataset.phase = p; };
 
@@ -132,7 +139,9 @@ export function renderReading(app, s, plan, ctx) {
     word.classList.remove('whole', 'fast');
     let lit = false;
     const lights = (ms) => { if (!lit) { lit = true; startLights(run, ms); } };
-    audio.playRecording(rec, { onStart: lights });
+    const playing = audio.playRecording(rec, { onStart: lights });
+    // During the picture check the pictures are inert while the word plays again.
+    if (before === 'check') gate.play(playing, rec && rec.durationMs);
     // If the sound does not start (no audio here), the lights still run on the stored length.
     lightsLater(() => lights(rec && rec.durationMs ? rec.durationMs : 1500), 1500);
     blendDone = () => {
@@ -177,6 +186,8 @@ export function renderReading(app, s, plan, ctx) {
     promptEl.textContent = TV ? 'Which picture is the word? Press OK on the one you read.' : 'Which picture is the word? Tap the one you read.';
     answerTimer = createRoundTimer(app.clock, () => app.hiddenSeq, { seq0 });
     answerTimer.start();
+    gate.wake();
+    screen.dataset.ready = '1';
     s.timer = answerTimer;
     if (TV) choiceEls[0].focus({ preventScroll: true });
   }
@@ -204,13 +215,17 @@ export function renderReading(app, s, plan, ctx) {
     return el;
   });
   choicesBox.append(...choiceEls);
-  const correctEl = choiceEls.find((el) => el.dataset.correct === '1');
+  const gate = createListenGate({ screen, box: choicesBox, choices: () => choiceEls, now: () => app.clock.now() });
 
   function onPick(el, ch, how = {}) {
     if (!ctx.alive() || phase !== 'check' && phase !== 'blending') return;
     if (resolved) return;
+    // While the word plays again, and during a cool-down, a pick does nothing (and is not wrong).
+    if (gate.inert || phase === 'blending') return;
+    const pickAt = how.at ?? app.clock.now();
     if (ch.correct) {
       resolved = true;
+      gate.stop();
       clearLights();
       const at = how.at ?? app.clock.now();
       const t = answerTimer || createRoundTimer(app.clock, () => app.hiddenSeq, { seq0 });
@@ -221,25 +236,40 @@ export function renderReading(app, s, plan, ctx) {
       if (how.helped) showHelped(el);
       screen.dataset.rt = String(m.rt);
       if (wrongTaps.length) extra.wrong = wrongTaps;
+      extra.nc = check.length;
+      if (guesses) extra.guesses = guesses;
+      if (plan.again) extra.again = 1;
       app.progress = recordRound(app.progress, READ_STAGE, entry.id, wrongs === 0, app.today(), extra);
-      ctx.noteRound(wrongs === 0, extra.t, false);
-      el.classList.remove('glow');
-      el.classList.add('happy');
+      ctx.noteRound(wrongs === 0, extra.t, false, { id: entry.id, guessed: guesses > 0, pause: false, again: !!plan.again });
       screen.classList.add('resolved');
       setPhase('done');
-      audio.tone('happy');
+      if (wrongs === 0) {
+        el.classList.add('happy');
+        audio.tone('happy');
+      } else {
+        screen.dataset.late = '1';
+        quietCheck(el);
+      }
       if (app.settings.speakWords) setTimeout(() => ctx.alive() && audio.speakWord(entry.word, true), 500);
       setTimeout(() => ctx.next(), RESOLVE_DELAY);
       return;
     }
     wrongs += 1;
+    if (isQuickGuess({ wrong: true, at: pickAt, activeAt: gate.activeAt })) { guesses += 1; screen.dataset.guesses = String(guesses); }
+    screen.dataset.wrongs = String(wrongs);
     if (wrongTaps.length < MAX_WRONG_TAPS) wrongTaps.push({ w: ch.word });
     el.classList.remove('wiggle');
     void el.offsetWidth; // restart the animation
     el.classList.add('wiggle');
-    // As in the other stages: the target plays again (here the stretched word, with its lights).
+    // As in the other stages: the target plays again (here the stretched word, with its lights),
+    // a cool-down, and the pictures change places. The answer is never shown.
+    gate.coolDown(coolDownMs(wrongs));
     setTimeout(() => ctx.alive() && !resolved && blend({ auto: true }), 250);
-    if (wrongs >= 2) correctEl.classList.add('glow');
+    setTimeout(() => {
+      if (!ctx.alive() || resolved) return;
+      el.classList.remove('wiggle');
+      gate.reshuffle(ctx.rng ? ctx.rng : Math.random);
+    }, globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : 520);
   }
 
   function finishPractised() {

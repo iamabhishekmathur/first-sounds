@@ -62,6 +62,11 @@ export function cardLines({ tv, name = 'your child' }) {
     ];
 }
 
+/** The grown-up line during a listen-first pause (after rounds of quick guesses). */
+export function listenFirstLine(name = 'your child') {
+  return `Looks like guessing: have ${name} say the sound out loud first.`;
+}
+
 /** The quiet line on round screens. */
 export const hintLine = (tv) => (tv ? 'Helped? Hold OK on the answer' : 'Helped? Press and hold the answer.');
 

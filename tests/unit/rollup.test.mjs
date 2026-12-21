@@ -241,7 +241,7 @@ test('a simulated year of 30-minute daily lessons stays small and bounded', () =
   const core = sanitiseCore(coreOf(d), knownIds(data, reading));
   const size = JSON.stringify(core).length;
   const parts = Object.fromEntries(Object.entries(core).map(([key, v]) => [key, JSON.stringify(v).length]));
-  const aggregates = parts.agg + parts.months + parts.days + parts.lessonDays + parts.rolledTo;
+  const aggregates = parts.agg + parts.months + parts.days + parts.lessonDays + parts.rolledTo + parts.tries;
   console.log(`# a year of 30-minute daily lessons: ${(size / 1024).toFixed(0)} KB (raw rounds ${(parts.progress / 1024).toFixed(0)} KB, raw lessons ${(parts.sessions / 1024).toFixed(0)} KB, aggregates ${(aggregates / 1024).toFixed(0)} KB); by quarter: ${sizes.map((x) => `${(x / 1024).toFixed(0)} KB`).join(', ')}`);
   assert.ok(size < 600 * 1024, `${size} bytes`);
   assert.ok(aggregates < 150 * 1024, `aggregates ${aggregates} bytes`);

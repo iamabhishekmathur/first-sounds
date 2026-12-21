@@ -3,7 +3,7 @@
 // syncing between devices.
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { setup, newPage, url, open, seed, holdGate, answerRound, hist, playLesson, GROUP1, FAMILY_CODE } from './helpers.mjs';
+import { setup, newPage, url, open, seed, holdGate, answerRound, hist, playLesson, waitChoices, GROUP1, FAMILY_CODE } from './helpers.mjs';
 
 let env;
 before(async () => { env = await setup(); });
@@ -149,8 +149,11 @@ test('a full reading round by touch: slide, the lights in order, say it fast, th
   assert.match(await page.getAttribute('.read-choices .choice[data-correct="0"]', 'class'), /wiggle/);
   await page.waitForFunction(() => globalThis.__fsLog.some((e) => e.type === 'sound' && e.id.startsWith('w:')));
   assert.ok(!(await page.evaluate(() => globalThis.__fsLog.some((e) => e.type === 'tone'))), 'no tone for a wrong tap');
+  // The pictures wait for the word and the cool-down; then the right one gets the quiet check.
+  await waitChoices(page);
+  await page.waitForSelector('[data-screen="round"][data-phase="check"]');
   await page.tap('.read-choices .choice[data-correct="1"]');
-  await page.waitForSelector('.read-choices .choice.happy');
+  await page.waitForSelector('.read-choices .choice.quiet');
   await page.waitForSelector('[data-screen="round"]:not([data-stage="3"]), [data-screen="done"]', { timeout: 5000 });
   // Recorded like the other stages: in the session and the round log, with the wrong tap.
   const st = await page.evaluate(() => ({ p: globalThis.__fsApp.progress.s3, s: globalThis.__fsApp.sessions }));
@@ -195,6 +198,7 @@ test('TV: a reading round with the keyboard only (OK on the road, say it fast, t
     await page.waitForSelector('[data-screen="round"]:not(.resolved)');
     if (await page.getAttribute('[data-screen="round"]', 'data-stage') === '3') break;
     const target = await page.getAttribute('[data-screen="round"]', 'data-target');
+    await waitChoices(page);
     for (let k = 0; k < 4 && !(await page.evaluate((t) => document.activeElement.matches(`.choice[data-sound="${t}"]`), target)); k++) await page.keyboard.press('ArrowRight');
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => !document.querySelector('.round.resolved'), null, { timeout: 6000 });

@@ -231,8 +231,10 @@ Blending sounds into words, with the parent's own stretched recordings ("mmmaaat
   (the rabbit) closes the tiles up and says the word at normal speed (speech, or
   `FirstSoundsTV.speak`). Then, for a word with a picture and another picture word available, a
   two-picture check (the other picture is from the same level with a different first sound when
-  possible). Wrong and right work as in the other stages (wiggle and the stretched word again;
-  glow after two wrong; first tap counts). Words without a picture, or with no possible other
+  possible). Wrong and right work as in the other stages (see "Listening first" below: the
+  pictures wait while the stretched word plays, a wrong pick plays it again with a cool-down and
+  the pictures change places, nothing is ever shown as the answer, only a first pick is
+  celebrated, and the first tap counts). Words without a picture, or with no possible other
   picture, end after the fast version and are stored as "practised" (`p: 1`), which never counts for
   mastery. With no speech at all (or word speech turned off), a word with a picture check goes
   straight to the check (showing its picture first would give the answer away); one without shows
@@ -273,16 +275,27 @@ Parent area > Tracker shows how practice is going. Every figure comes from pure 
   answer times: the typical (median) answer time per stage over the last 7 days against the 7
   before, a chart of the daily median per stage for 30 days ("lower is better"), and "answer time
   through the lesson": the median per 5-minute block of the lessons of the last 14 days (answers
-  slowing towards the end suggest attention drops). Interrupted rounds are left out.
+  slowing towards the end suggest attention drops). Every answer time counts **right first tries
+  only**: not a round with a wrong tap or a quick guess, not a helped or interrupted one (the chart
+  caption says so), so guessing can never make speed look better. Older aggregate buckets that
+  mixed in every right answer are used only when they had no wrong taps and nothing helped, and
+  lessons from before this rule (no `ft`) use their raw rounds, not their block histograms.
 - **Answer time per sound and word:** the median of the last 6 usable rounds, its trend against the
   6 before (15% either way), replays per round and the share marked "helped". Slowest first.
+- **Guessing (at the top when it matters):** when more than 30% of the last 7 days' rounds (at least
+  10) had a quick guess, a short sentence opens the Tracker: how many, that tapping fast no longer
+  wins, and to have your child say the sound out loud first.
 - **Summary:** days practised in the last 7 and 30 days, lessons and minutes, right-first-time in the
-  last 7 days against the 7 before, sounds solid per stage (out of the game targets), readiness
+  last 7 days against the 7 before and against chance, quick guesses in the last 7 days, sounds solid per stage (out of the game targets), readiness
   check, and lessons stopped early in the last 14 days (abandoned or "tired", out of the lessons
   that count: "interrupted" ones do not).
-- **Over time** (30 days): rounds per day, right-first-time per day, solid sounds per stage.
+- **Over time** (30 days): rounds per day, right-first-time per day **against chance** (a dashed
+  line over a light band: 50% for each 2-choice round and 33% for each 3-choice round, averaged
+  over the rounds actually played that day, with "At chance means tapping without listening"),
+  quick guesses per day (the share of rounds with one, with a 30% line), solid sounds per stage.
+  The table adds chance and quick guesses per day.
 - **Recent lessons:** date, time, minutes played of planned, completion (a small bar, the
-  percentage and how it ended), its blocks, rounds, right first time.
+  percentage and how it ended), its blocks, rounds, right first time, quick guesses.
 - **Sounds:** one row per sound with group, mode, status and last-6 score per stage, days practised,
   last practised and a trend (the last 8 rounds of the stage being worked on; up/down compares the
   last 4 with the 4 before). Ordered "needs attention first" (learning sounds with the lowest recent
@@ -300,6 +313,13 @@ What is recorded for it (from this version on; older data simply has none and st
   times; older rounds have none and count by the old rule).
 - Each round gains `ses` (its session id) and, if any, `wrong: [{ w: word } | { g: grapheme }, s?]`
   where `s` is the sound the tapped picture or letter stands for in that round.
+- Since "Listening first": every round with choices has `nc` (how many), and when any `guesses`
+  (quick-guess taps), `lf` (a listen-first pause came first) and `again` (an item coming back).
+  A lesson has `gk` (rounds with choices), `guessed` (of them, rounds with a quick guess), `pauses`
+  and `ft: 1` (its block histograms are first tries only). A readiness result may have `guess: 1`.
+  Rounds from before have none of these: for them the Tracker estimates guessing (a wrong tap,
+  with taps on average under 2 s apart; marked "est.") and the choices (2, or 3 once the sound
+  had 6 earlier rounds, or more than one different wrong tap; Read it 2).
 
 Per-day figures use a session's own totals for its rounds, plus every round with no known session
 (rounds played before sessions existed), so nothing is counted twice. Solid-over-time is worked out
@@ -356,6 +376,16 @@ status of its oldest kept rounds. A brand-new install shows an explanation inste
   `speed.test.mjs` (every new Tracker figure), `rollup.test.mjs` (roll-up, two devices rolling up at
   once, old docs, the new doc fields, a simulated year) and `budget.test.mjs` (the daily caps and the
   next day, with a fake clock and a fake server).
+- `tests/unit/guess.test.mjs`: the cool-down schedule, quick-guess classification, listen-first
+  trigger and spacing, items coming back (and planned as "again"), the reshuffle, the estimate for
+  old rounds, speed medians with first tries only, the guessing rate per day and per lesson, the
+  chance weighting, the tries rows (roll-up and folding), and sanitise, merge and push with the new
+  fields and with old docs. `tests/browser/guessing.test.mjs`: on touch and on the TV with the
+  keyboard: no glow ever, taps during the sound and the cool-down ignored and not recorded, the
+  reshuffle (TV focus to the first choice, never lost), the full celebration for a first try and the
+  quiet one for a late answer, items coming back later in the lesson, listen-first after 3 guessing
+  rounds and not again within 5, the Read it picture check, and the Tracker's guessing rate and
+  chance line. `guessing-screenshots.test.mjs` writes screenshots 56 to 60 and `tv-36` to `tv-40`.
 - `tests/unit/variety.test.mjs`: the new Auto thresholds, See it earlier, the stuck rule, 3
   choices, picture rotation and choice sets, no triple repeats, alternating blocks, the
   celebration rotation, the grown-up card rule and the helped count.
@@ -394,6 +424,7 @@ n rounds), `?idleMs=<ms>` and `?awayMs=<ms>` (abandonment), and `?tv=1` / `?tv=0
 | `js/game.js` | Child screens: home, lessons (blocks, wiggle breaks, the progress bar), Hear it, See it, readiness, all done |
 | `js/lesson.js` | Pure lesson rules: blocks, breaks, the effective lesson length, abandonment figures |
 | `js/timing.js`, `js/help.js` | Answer times on an active clock; the "answered with help" hold |
+| `js/guess.js`, `js/listen.js` | Listening first: the pure rules (cool-downs, quick guesses, listen-first, items coming back) and the choices' listening gate (inert while the sound plays, cool-down, reshuffle) |
 | `js/rollup.js` | Daily aggregates of older rounds and lessons, and their merge rules |
 | `js/budget.js` | The daily caps on server operations per device |
 | `js/grownup.js` | The "For grown-ups" card rule, hint texts, celebrations, and their per-device state |
@@ -506,6 +537,42 @@ not start. Warnings are listed under the parent menu.
   parent's "z", star, cow with the parent's "m", balloon), each with its own gentle animation (none
   under reduced motion) and parent line; consecutive lessons always differ.
 
+## Listening first (no guessing)
+
+A three-year-old holding the remote found that tapping fast wins: after two wrong taps the right
+answer used to glow. Now nothing reveals the answer, and listening is the easiest way to win. In
+Hear it, See it, the Read it picture check and (where it applies) the readiness check, on touch and
+on the TV. The rules and their numbers are in `js/guess.js` (constants at the top, easy to tune);
+the screen side is `js/listen.js`.
+
+- **No giveaway:** there is no glow. After each wrong tap the target sound plays again and the
+  choices change places with a gentle slide (a uniformly random new order, so the spot just tapped
+  is never a sure thing; no slide under reduced motion). On the TV focus goes to the first choice.
+  The round goes on until the right answer; there is no limit.
+- **Listen before choosing:** the choices are inert while the target sound plays (the first play,
+  which now starts a moment after the round appears, and every replay): a tap or OK does nothing.
+  A sound that never reports its end (blocked audio) holds them for its length plus 1.2 s at most.
+- **Cool-down after a wrong tap:** `COOL_DOWN_MS` = 1.5 s after the first, 2.5 s after the second,
+  3.5 s from the third on, within the round. The choices dim a little and a small ear shows while
+  the sound plays again. Taps meanwhile are ignored and are **not** recorded as wrong. Inert choices
+  stay focusable (`aria-disabled`), so the TV focus is never lost.
+- **Rewards only for first tries:** right first time gets the full happy animation and tone, and the
+  progress bar moves on. Right after a wrong tap gets a quiet check (no tone, no dance) and the item
+  comes back later in the same lesson, after at least 3 other rounds, once per item per lesson (in a
+  block that may play its stage; mixed blocks may play any). The readiness check has one answer:
+  the right one gets the happy response, the other one the quiet check (no failure, it moves on).
+  Mastery is unchanged: rounds with wrong taps were already not "good".
+- **Quick guesses:** a wrong tap within `QUICK_GUESS_MS` (1.5 s) of the choices becoming active
+  (after the sound or a cool-down) is a quick guess; each round records `guesses` and its wrong
+  taps as before. After 3 rounds in a row with at least one, the next round opens with the
+  **listen-first pause**: a calm big ear, the target sound twice, then the choices come back
+  (nothing to press, nothing to tap meanwhile). The grown-up line reads "Looks like guessing: have
+  your child say the sound out loud first." (the app has no name setting; the line follows "Show
+  grown-up hints"). At most once every 5 rounds. The pause is not part of the answer time (`rt`
+  starts when the choices come back), and the Stop dialog or the parent area hold it where it is.
+  Read it rounds count towards the streak; the pause itself comes on the next Hear it or See it
+  round.
+
 ## How the rules are applied
 
 - **Solid** means at least 5 good rounds among the last 6 (practised reading rounds do not count),
@@ -549,7 +616,8 @@ not start. Warnings are listed under the parent menu.
   played keeps playing, even if the change made new targets of earlier (not yet recorded or solid)
   sounds, as position modes did for the th sounds, ng and the long vowels.
 - **Readiness**: a bonus round half way through a lesson, at most once a day, after group 1 is
-  solid in See it. It does not count toward a block's rounds.
+  solid in See it. It does not count toward a block's rounds. A wrong answer within 1.5 s of the
+  question is marked `guess: 1`.
 
 ## Daily aggregates
 
@@ -563,7 +631,11 @@ everything), so older detail is rolled up on the device (`js/rollup.js`) before 
   12, 15, 20, 30, 60 s). Histograms add up across days, so a median over any period is taken from
   the summed bins, interpolated inside the bin (within about 15%); medians of raw rounds are exact.
   Lessons older than 30 days go into `lessonDays` (lessons, rounds, minutes planned and played,
-  and how they ended). After 30 days the per-item daily buckets fold into per-item `months` and
+  and how they ended). **Tries rows** (`tries`, per day and stage, since "Listening first"): rounds,
+  rounds with an answer, right first time, rounds with a quick guess (and how many of them were
+  estimated), quick-guess taps, the sum of 1/choices (for chance), listen-first pauses and a
+  histogram of first-try answer times. They are folded into a per-month row with the buckets, and
+  merge like the day totals (per key the row with more rounds). After 30 days the per-item daily buckets fold into per-item `months` and
   per-day stage totals (`days`), so the size stops growing with every item and day.
 - **Never counting a round twice:** a round is either raw or aggregated. Each item has a watermark
   (`rolledTo`): rounds at or before it are in the aggregates and are dropped from the raw lists by

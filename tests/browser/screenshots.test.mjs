@@ -2,7 +2,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
-import { setup, newPage, url, open, seed, holdGate, hist, answerRound, GROUP1 } from './helpers.mjs';
+import { setup, newPage, url, open, seed, holdGate, hist, answerRound, waitChoices, GROUP1 } from './helpers.mjs';
 import { MODES_FIXTURE, realisticHistory, seedTracker } from './trackerdata.mjs';
 
 const OUT = new URL('../../screenshots/', import.meta.url).pathname;
@@ -98,17 +98,18 @@ test('stage 1 screens', async () => {
   const { page, context, errors } = await freshWithRecordings(env, {}, { seed: 2, today: '2026-11-10' });
   await page.tap('[data-testid="play"]');
   await page.waitForSelector('[data-screen="round"]');
+  await waitChoices(page);
   await shot(page, '12-hear-it');
   const t = await page.getAttribute('[data-screen="round"]', 'data-target');
   const wrong = page.locator(`.choice:not([data-sound="${t}"])`).first();
   await wrong.tap();
-  await wrong.tap();
-  await page.waitForSelector('.choice.glow');
-  await page.waitForTimeout(600);
-  await shot(page, '13-hear-it-glow-after-two-wrong');
+  await page.waitForFunction(() => document.querySelector('[data-screen="round"]').dataset.shuffles === '1');
+  await page.waitForTimeout(300);
+  await shot(page, '13-hear-it-cool-down-after-a-wrong-tap');
+  await waitChoices(page);
   await page.tap(`.choice[data-sound="${t}"]`);
   await page.waitForTimeout(800);
-  await shot(page, '14-hear-it-correct');
+  await shot(page, '14-hear-it-late-answer-quiet');
   await context.close();
 
   const p3 = await freshWithRecordings(env, {}, { seed: 4, today: '2026-11-10' }, { progress: { s1: goingWell(GROUP1), s2: {} } });

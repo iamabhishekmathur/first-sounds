@@ -642,12 +642,12 @@ function hasWork(cands, progress, stage) {
 /**
  * Plan the next round. Returns null when nothing is playable.
  * stage: play this stage (1 or 2) only (a lesson block); null lets the rules pick, as before.
- * review, maxLearning, maxNew, recent: see chooseTarget.
+ * review, maxLearning, maxNew, recent: see chooseTarget. forceId: play this target (reason 'again').
  * { stage: 1|2, mode: 'hear'|'see-letter'|'pick-letter', position: 'start'|'end'|'anywhere', target, reason, choices }
  */
 export function planRound({
   data, recorded, progress, rng, lastId = null, lastWord = null, newCount = { 1: 0, 2: 0 },
-  stage: only = null, review = false, maxLearning, maxNew, recent = [], rotation = null,
+  stage: only = null, review = false, maxLearning, maxNew, recent = [], rotation = null, forceId = null,
 }) {
   const c1 = only === 2 ? [] : candidates(data, recorded, progress, 1);
   const c2 = only === 1 ? [] : candidates(data, recorded, progress, 2);
@@ -661,7 +661,11 @@ export function planRound({
     const p2 = w2 ? (w1 ? 0.5 : 0.8) : 0.3;
     stage = rng() < p2 ? 2 : 1;
   }
-  const chosen = chooseTarget({
+  // An item coming back later in the lesson (answered right only after a wrong tap): that target,
+  // or nothing when it is no longer playable in this stage.
+  const forced = forceId ? (stage === 1 ? c1 : c2).find((x) => x.id === forceId) : null;
+  if (forceId && !forced) return null;
+  const chosen = forced ? { sound: forced, reason: 'again' } : chooseTarget({
     cands: stage === 1 ? c1 : c2, progress, stage, rng, lastId, newThisSession: newCount[stage] || 0,
     review, recent, ...(maxLearning != null ? { maxLearning } : {}), ...(maxNew != null ? { maxNew } : {}),
   });

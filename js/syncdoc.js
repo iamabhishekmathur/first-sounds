@@ -14,7 +14,12 @@
 //   recordings: { [soundId]: { updatedAt, mime, durationMs, trimmed, size } } (last writer wins)
 // }
 // round = { c: 1|0, d: 'YYYY-MM-DD', id, t: ms, ses?: session id, wrong?: [tap], p?: 1,
-//           rt?: ms, replays?: n, moves?: n, helped?: 1, interrupted?: 1 }
+//           rt?: ms, replays?: n, moves?: n, helped?: 1, interrupted?: 1,
+//           nc?: choices, guesses?: n, lf?: 1, again?: 1 }
+//   nc: how many choices the round had (every round from the version that stopped rewarding
+//   guesses has it; js/guess.js); guesses: wrong taps within 1.5 s of the choices becoming active;
+//   lf: a listen-first pause came before the choices; again: the item came back in the lesson
+//   because it was answered right only after a wrong tap.
 //   p: 1 marks a reading round with no picture check ("practised"): it never counts for mastery.
 //   rt: answer time in ms (from when the child could first answer to the right answer, hidden and
 //   parent-area time left out); replays: target sound replayed; moves: D-pad moves or taps beside the
@@ -27,21 +32,26 @@
 //   practised: how many of its rounds were practised reading rounds (no right or wrong answer).
 //   A lesson is one session: minutes is its planned length, blocks its parts of about 5 minutes,
 //   early: 1 when the parent ended it early. Sessions from before lessons have none of these.
-// readiness result = { id, d, pair, asked, chose, correct, at, rt?, moves?, helped?, interrupted? }
+// readiness result = { id, d, pair, asked, chose, correct, at, rt?, moves?, helped?, interrupted?, guess? }
+//   guess: 1 when the answer was wrong and came within 1.5 s of the question.
 //   A session grows while it is played (same id), so of two versions the one with more rounds wins.
 //   ended: 'completed' | 'early' | 'abandoned'; reason: 'tired' | 'interrupted' (early only);
 //   actual: minutes played (blocks only, breaks and pauses left out); frac: share of the lesson
 //   completed (0 to 1). Each block may carry h: its answer-time histogram (js/rollup.js RT_BINS).
+//   guessed: rounds with a quick guess, of gk rounds with choices; pauses: listen-first pauses;
+//   ft: 1 when the block histograms hold right-first-time answers only (older ones mixed in every
+//   right answer, so the Tracker uses the raw rounds instead).
 // lessonAdapt = { minutes, at: ms, since: ms, why? } | null   the effective lesson length (js/lesson.js
 //   adaptLength): last writer wins; lessons started after `since` count towards the next change.
-// agg, rolledTo, lessonDays, sessionsTo, months, days, foldedTo: aggregates of older rounds and
-// lessons (js/rollup.js).
+// agg, rolledTo, lessonDays, sessionsTo, months, days, foldedTo, tries: aggregates of older rounds
+// and lessons (js/rollup.js).
 // A progress reset is a tombstone: rounds, readiness results and sessions older than resetAt are dropped.
 // Documents written before sessions (or reading) existed simply have none: every field is optional on input.
 
 import { WORD_HISTORY_KEEP, QUICK_PRESETS, RAW_CAP } from './logic.js';
 import {
   mergeAgg, mergeRolledTo, mergeLessonDays, mergeDays, rolledOf, cleanAgg, cleanRolledTo, cleanLessonDays, cleanDays, cleanMonths,
+  mergeTries, cleanTries,
 } from './rollup.js';
 
 export const STAGES = ['s1', 's2', 's3'];
@@ -124,7 +134,7 @@ export function emptyDoc() {
   return {
     settings: null, settingsAt: 0, progress: { s1: {}, s2: {}, s3: {} }, resetAt: 0, readiness: [], sessions: [], blendOverride: null,
     lessonAdapt: null, agg: {}, rolledTo: { s1: {}, s2: {}, s3: {} }, lessonDays: {}, sessionsTo: 0,
-    months: {}, days: {}, foldedTo: '', recordings: {},
+    months: {}, days: {}, foldedTo: '', tries: {}, recordings: {},
   };
 }
 
@@ -238,6 +248,11 @@ export function mergeDocs(a, b) {
   const keepMonths = (d) => (resetAt ? Object.fromEntries(Object.entries(d || {}).filter(([m]) => Date.parse(`${m}-01T00:00:00Z`) + 32 * 864e5 >= resetAt)) : d);
   const months = mergeAgg(keepMonths(a.months), keepMonths(b.months));
   const days = mergeDays(keepAgg(a.days), keepAgg(b.days));
+  // Tries rows: days after foldedTo (folded days are in their month's row), and the months.
+  const triesOf = (d) => Object.fromEntries(Object.entries(d || {}).filter(([k]) => (k.length === 7
+    ? !resetAt || Date.parse(`${k}-01T00:00:00Z`) + 32 * 864e5 >= resetAt
+    : (!foldedTo || k > foldedTo) && (!resetAt || Date.parse(`${k}T23:59:59Z`) + 14 * 3600e3 >= resetAt))));
+  const tries = mergeTries(triesOf(a.tries), triesOf(b.tries));
   const lessonDays = mergeLessonDays(keepAgg(a.lessonDays), keepAgg(b.lessonDays));
   const rolledTo = mergeRolledTo(a.rolledTo, b.rolledTo);
   const sessionsTo = Math.max(num(a.sessionsTo), num(b.sessionsTo));
@@ -291,7 +306,7 @@ export function mergeDocs(a, b) {
     recordings[id] = tx !== ty ? (tx > ty ? x : y) : (canon(x) >= canon(y) ? x : y);
   }
 
-  return { settings, settingsAt, progress, resetAt, readiness, sessions, blendOverride, lessonAdapt, agg, rolledTo, lessonDays, sessionsTo, months, days, foldedTo, recordings };
+  return { settings, settingsAt, progress, resetAt, readiness, sessions, blendOverride, lessonAdapt, agg, rolledTo, lessonDays, sessionsTo, months, days, foldedTo, tries, recordings };
 }
 
 /** A well-formed lessonAdapt, or null. */
@@ -331,6 +346,7 @@ export function coreOf(doc) {
     lessonAdapt: d.lessonAdapt || null, agg: d.agg || {}, rolledTo: d.rolledTo || { s1: {}, s2: {}, s3: {} },
     lessonDays: d.lessonDays || {}, sessionsTo: num(d.sessionsTo),
     months: d.months || {}, days: d.days || {}, foldedTo: typeof d.foldedTo === 'string' ? d.foldedTo : '',
+    tries: d.tries || {},
   };
 }
 
@@ -375,6 +391,7 @@ export function sanitiseCore(input, validIds) {
       const o = { id: r.id, at: r.at };
       for (const [k, max] of [['d', 20], ['pair', 80], ['asked', 80], ['chose', 80]]) if (str(r[k], max) != null) o[k] = r[k];
       if ('correct' in r) o.correct = !!r.correct;
+      if (r.guess) o.guess = 1;
       return Object.assign(o, cleanTiming(r));
     });
   out.sessions = (Array.isArray(d.sessions) ? d.sessions : []).slice(-SESSION_KEEP * 2).map(cleanSession).filter(Boolean);
@@ -388,6 +405,7 @@ export function sanitiseCore(input, validIds) {
   out.months = cleanMonths(d.months, okId);
   out.days = cleanDays(d.days);
   out.foldedTo = typeof d.foldedTo === 'string' && DAY.test(d.foldedTo) ? d.foldedTo : '';
+  out.tries = cleanTries(d.tries);
   return out;
 }
 
@@ -424,6 +442,12 @@ function cleanRound(r) {
     }).filter(Boolean);
     if (taps.length) o.wrong = taps;
   }
+  // Since the version that stopped rewarding guesses (older rounds have none of these).
+  const nc = Math.round(num(r.nc));
+  if (nc >= 2 && nc <= 6) o.nc = nc;
+  if (r.guesses != null && count(r.guesses) > 0) o.guesses = Math.min(1000, count(r.guesses));
+  if (r.lf) o.lf = 1;
+  if (r.again) o.again = 1;
   return Object.assign(o, cleanTiming(r));
 }
 
@@ -440,6 +464,12 @@ function cleanSession(x) {
   if (o.ended === 'early' && (x.reason === 'tired' || x.reason === 'interrupted')) o.reason = x.reason;
   if (x.actual != null && Number.isFinite(Number(x.actual))) o.actual = Math.min(600, Math.max(0, Math.round(Number(x.actual) * 10) / 10));
   if (x.frac != null && Number.isFinite(Number(x.frac))) o.frac = Math.min(1, Math.max(0, Math.round(Number(x.frac) * 100) / 100));
+  if (x.gk != null && count(x.gk) > 0) {
+    o.gk = Math.min(count(x.gk), o.rounds);
+    o.guessed = Math.min(count(x.guessed), o.gk);
+  }
+  if (x.pauses != null && count(x.pauses) > 0) o.pauses = Math.min(1000, count(x.pauses));
+  if (x.ft) o.ft = 1;
   if (Array.isArray(x.blocks)) {
     const blocks = x.blocks.slice(0, MAX_BLOCKS).map(cleanBlock).filter(Boolean);
     if (blocks.length) o.blocks = blocks;
@@ -542,10 +572,17 @@ export function deltaDoc(local, base) {
     }
   }
   if (l.foldedTo > b.foldedTo) { out.foldedTo = l.foldedTo; any = true; }
+  const tr = mergeTries(l.tries, b.tries);
+  for (const [day, d] of Object.entries(tr)) {
+    for (const [st, v] of Object.entries(d)) {
+      const bv = b.tries[day] && b.tries[day][st];
+      if (canon(v) !== canon(bv)) { (out.tries[day] ||= {})[st] = v; any = true; }
+    }
+  }
   return any ? out : null;
 }
 
 function hasContent(d) {
-  return !!(d.settings || d.resetAt || d.blendOverride || d.lessonAdapt || d.sessionsTo || d.foldedTo || Object.keys(d.agg || {}).length || (d.readiness || []).length || (d.sessions || []).length
+  return !!(d.settings || d.resetAt || d.blendOverride || d.lessonAdapt || d.sessionsTo || d.foldedTo || Object.keys(d.agg || {}).length || Object.keys(d.tries || {}).length || (d.readiness || []).length || (d.sessions || []).length
     || STAGES.some((st) => Object.keys(d.progress[st] || {}).length));
 }

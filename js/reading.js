@@ -303,8 +303,13 @@ export function chooseWord({
  * Plans a reading round, or null. speech: whether the fast version can be spoken (affects nothing
  * here, but kept in the plan for the screen). { word, reason, choices: [2] | null }.
  */
-export function planReading({ reading, progress, recorded, rng, newThisSession = 0, lastId = null, ...more }) {
+export function planReading({ reading, progress, recorded, rng, newThisSession = 0, lastId = null, forceId = null, ...more }) {
   const available = availableWords(reading, progress, recorded);
+  // A word coming back later in the lesson (picked right only after a wrong pick), when still available.
+  if (forceId) {
+    const word = available.find((w) => w.id === forceId);
+    return word ? { word, reason: 'again', choices: pictureChoices(word, available, rng) } : null;
+  }
   const chosen = chooseWord({ available, progress, rng, newThisSession, lastId, ...more });
   if (!chosen) return null;
   return { word: chosen.word, reason: chosen.reason, choices: pictureChoices(chosen.word, available, rng) };

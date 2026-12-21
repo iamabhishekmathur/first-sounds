@@ -3,7 +3,7 @@
 // the OK-hold gate, the TV parent menu, Back, and speech through the wrapper's bridge.
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { setup, newPage, url, open, seed, storedState, holdGate, hist, GROUP1, FAMILY_CODE } from './helpers.mjs';
+import { setup, newPage, url, open, seed, storedState, holdGate, hist, waitChoices, GROUP1, FAMILY_CODE } from './helpers.mjs';
 import { MODES_FIXTURE, realisticHistory, seedTracker } from './trackerdata.mjs';
 
 const VIEWPORTS = [{ width: 1920, height: 1080 }, { width: 1280, height: 720 }];
@@ -109,16 +109,26 @@ async function answerByKeys(page, { wrongFirst = false } = {}) {
   });
   assert.ok(await focusedIs(page, '.choice:first-of-type'), 'focus starts on the first choice');
   await assertFocus(page, 'at the start of a round');
+  await waitChoices(page);
   if (wrongFirst) {
     const wrong = info.sounds.find((s) => s !== info.target);
     await chooseByKeys(page, wrong);
     await page.waitForSelector(`.choice.wiggle[data-sound="${wrong}"]`);
     assert.equal(await page.locator('.round.resolved').count(), 0, 'a wrong choice does not end the round');
     await page.waitForFunction((t) => globalThis.__fsLog.filter((e) => e.type === 'sound' && e.id === t).length >= 2, info.target);
+    // The choices reshuffle and focus goes to the first one; it is never lost meanwhile.
+    await page.waitForFunction(() => document.querySelector('[data-screen="round"]').dataset.shuffles === '1');
+    assert.ok(await focusedIs(page, '.choice:first-of-type'), 'focus on the first choice after the shuffle');
     await assertFocus(page, 'after a wrong choice');
+    await page.keyboard.press('Enter'); // OK during the cool-down: ignored, not a wrong tap
+    assert.equal(await page.getAttribute('[data-screen="round"]', 'data-wrongs'), '1');
+    await assertFocus(page, 'during the cool-down');
+    await waitChoices(page);
+    await assertFocus(page, 'after the cool-down');
   }
   await chooseByKeys(page, info.target);
-  await page.waitForSelector(`.round.resolved .choice.happy[data-sound="${info.target}"]`);
+  await page.waitForSelector(`.round.resolved .choice.${wrongFirst ? 'quiet' : 'happy'}[data-sound="${info.target}"]`);
+  assert.equal(await page.locator('.glow').count(), 0, 'nothing ever glows');
   await assertFocus(page, 'after the right choice');
   assert.equal(await back(page), true, 'Back during a game is handled (and does nothing)');
   assert.equal(await screen(page), 'round');
@@ -277,7 +287,7 @@ for (const vp of VIEWPORTS) {
     assert.ok(await focusedIs(page, '.ready-row:nth-child(2)'));
     const chose = await page.getAttribute('.ready-row:nth-child(2)', 'aria-label');
     await page.keyboard.press('Enter');
-    await page.waitForSelector('.ready-row.happy');
+    await page.waitForSelector('.ready-row.happy, .ready-row.quiet');
     await assertFocus(page, 'after the readiness answer');
     await page.waitForSelector('[data-screen="round"]');
     const st = await storedState(page);

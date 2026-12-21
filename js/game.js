@@ -19,10 +19,15 @@ import {
   blockCount, nextBlock, stageFigures, mixStages, blockOver, lessonFraction, wiggleAt, effectiveLength, adaptLength,
   MINUTE_MS, BLOCK_MINUTES, BREAK_MS, READINESS_AT, IDLE_MINUTES, AWAY_MINUTES,
 } from './lesson.js';
-import { histOf } from './rollup.js';
+import { histOf, speedOk } from './rollup.js';
 import {
-  showCard, helpedCount, childName, cardLines, hintLine, celebrationAt, CELEBRATIONS, loadPrefs, savePrefs,
+  showCard, helpedCount, childName, cardLines, hintLine, listenFirstLine, celebrationAt, CELEBRATIONS, loadPrefs, savePrefs,
 } from './grownup.js';
+import {
+  coolDownMs, isQuickGuess, guessState, noteGuessRound, listenFirstDue, notePause, requeue, dueItem, dropItem,
+  LISTEN_FIRST_PLAYS, LISTEN_FIRST_GAP_MS,
+} from './guess.js';
+import { createListenGate, quietCheck } from './listen.js';
 
 const RESOLVE_DELAY = 2200;
 /** Stop on a touch screen is a press and hold of this long (a toddler's tap does nothing). */
@@ -105,16 +110,30 @@ function saveRecord(app, s) {
   app.save('sessions');
 }
 
-/** Adds a played round to the lesson record and its block, and saves both with the progress. */
-function noteSessionRound(app, s, stage, firstTry, t, practised = false) {
+/**
+ * Adds a played round to the lesson record and its block, and saves both with the progress.
+ * info (rounds with choices): { id: the sound or word, guessed: a quick guess in it, pause: a
+ * listen-first pause came first, again: it was an item coming back }. A right answer after a wrong
+ * tap queues the item to come back later in the lesson (js/guess.js requeue: once per item); a
+ * round with a quick guess moves the lesson towards a listen-first pause.
+ */
+function noteSessionRound(app, s, stage, firstTry, t, practised = false, info = null) {
   const r = s.record;
   r.rounds += 1;
   s.lastAnswerActive = app.clock.now();
   if (firstTry) r.correct += 1;
   if (practised) r.practised = (r.practised || 0) + 1;
+  if (info) {
+    r.gk = (r.gk || 0) + 1;
+    if (info.guessed) r.guessed = (r.guessed || 0) + 1;
+    if (info.pause) r.pauses = (r.pauses || 0) + 1;
+    s.guess = noteGuessRound(s.guess, info.guessed);
+    if (!firstTry && info.id != null) s.queue = requeue(s.queue, { stage, id: info.id, done: s.done + 1 });
+  }
   r.end = Math.max(r.start, t);
   if (!r.stages.includes(stage)) r.stages = [...r.stages, stage].sort();
   s.done += 1;
+  if (info && listenFirstDue(s.guess, s.done)) s.listenFirstNext = true;
   if (s.block) {
     s.block.rounds += 1;
     s.blockRec.rounds = s.block.rounds;
@@ -124,7 +143,8 @@ function noteSessionRound(app, s, stage, firstTry, t, practised = false) {
   Object.assign(r, playedAt(s, s.lastAnswerActive));
   app.save('progress');
   saveRecord(app, s);
-  updateBars(app);
+  // The bar moves on with a right first try; after a wrong tap it is left to its regular update.
+  if (firstTry || practised || !info) updateBars(app);
 }
 
 /* ---------- the lesson progress bar ---------- */
@@ -360,10 +380,12 @@ export function startSession(app, { card = true } = {}) {
     lastId: null, lastWord: null, lastWordId: null, recent: [], newCount: { 1: 0, 2: 0, 3: 0 }, pendingNext: false,
     maxLearning: maxLearningFor(minutes), maxNew: maxNewFor(minutes),
     readinessDone: false, timer: null, resume: null,
+    guess: guessState(), listenFirstNext: false, queue: null,
   };
   // The lesson record for the parent's Tracker: one session, with its blocks. Saved from its first
   // played round on, and updated after every round; it is pushed with the progress at block ends.
-  s.record = { id: newId(), d: app.today(), start: now, end: now, stages: [], rounds: 0, correct: 0, minutes, blocks: [], actual: 0, frac: 0 };
+  // ft: its block histograms hold right-first-time answers only (see blockHist).
+  s.record = { id: newId(), d: app.today(), start: now, end: now, stages: [], rounds: 0, correct: 0, minutes, blocks: [], actual: 0, frac: 0, ft: 1 };
   app.session = s;
   // Remembered on this device until the lesson ends: if the page is closed meanwhile, the next start
   // records the lesson as abandoned (at its last answer).
@@ -472,7 +494,8 @@ function blockHist(app, s) {
   for (const st of ['s1', 's2', 's3']) {
     for (const hist of Object.values(app.progress[st] || {})) {
       for (const r of hist) {
-        if (r && r.ses === s.record.id && r.t >= b.start && r.t <= Date.now() && typeof r.rt === 'number' && !r.interrupted && r.rt <= 60000 && !r.p) rts.push(r.rt);
+        // Right first time only (never a round with a wrong tap or a guess), like every speed figure.
+        if (r && r.ses === s.record.id && r.t >= b.start && r.t <= Date.now() && speedOk(r)) rts.push(r.rt);
       }
     }
   }
@@ -526,6 +549,13 @@ function next(app, s) {
       return;
     }
   }
+  // An item answered right only after a wrong tap comes back, a few rounds later, when this block
+  // may play its stage.
+  const due = dueItem(s.queue, s.done, b.stage === 'mix' ? mixStages(figures(app)) : [b.stage]);
+  if (due) {
+    s.queue = dropItem(s.queue, due);
+    if (playStage(app, s, due.stage, false, due.id)) return;
+  }
   let stage = b.stage;
   if (stage === 'mix') {
     const turn = mixStages(figures(app));
@@ -538,8 +568,8 @@ function next(app, s) {
   finishEmpty(app, s);
 }
 
-function playStage(app, s, stage, review) {
-  const more = { review, recent: s.recent, maxLearning: s.maxLearning, maxNew: s.maxNew };
+function playStage(app, s, stage, review, forceId = null) {
+  const more = { review, recent: s.recent, maxLearning: s.maxLearning, maxNew: s.maxNew, forceId };
   if (stage === READ_STAGE) {
     if (!readingState(app).unlocked) return false;
     const plan = planReading({
@@ -548,6 +578,7 @@ function playStage(app, s, stage, review) {
     });
     if (!plan) return false;
     if (plan.reason === 'new') s.newCount[3] += 1;
+    if (forceId) plan.again = true;
     s.lastWordId = plan.word.id;
     s.recent.push(plan.word.id);
     const ctx = {
@@ -555,7 +586,8 @@ function playStage(app, s, stage, review) {
       topbar: () => topbar(app, s),
       hint: () => grownupHint(),
       next: () => next(app, s),
-      noteRound: (firstTry, t, practised) => noteSessionRound(app, s, READ_STAGE, firstTry, t, practised),
+      noteRound: (firstTry, t, practised, info) => noteSessionRound(app, s, READ_STAGE, firstTry, t, practised, info),
+      rng: () => app.rng(),
     };
     const show = () => { s.resume = show; renderReading(app, s, plan, ctx); };
     show();
@@ -566,6 +598,7 @@ function playStage(app, s, stage, review) {
     lastId: s.lastId, lastWord: s.lastWord, newCount: s.newCount, stage, rotation: app.picRotation, ...more,
   });
   if (!round) return false;
+  if (forceId) round.again = true;
   // Picture rotation and choice sets, kept for the page's life (so across lessons on the TV).
   app.picRotation = noteChoices(app.picRotation, round.target.id, round.choices);
   if (round.reason === 'new') s.newCount[round.stage] += 1;
@@ -593,19 +626,28 @@ function renderRound(app, s, round) {
   const timer = createRoundTimer(app.clock, () => app.hiddenSeq);
   s.timer = timer;
   let wrongs = 0;
+  let guesses = 0; // wrong taps within QUICK_GUESS_MS of the choices becoming active (js/guess.js)
   const wrongTaps = []; // what was tapped wrongly, for the Tracker's mix-ups
   let resolved = false;
   let answer = null; // { id, pressAt, helped } once answered
+  // A listen-first pause before the choices (after rounds of quick guesses): the sound twice, then the choices.
+  let pause = !!s.listenFirstNext;
+  let pausing = false;
+  if (pause) { s.listenFirstNext = false; s.guess = notePause(s.guess, s.done); }
   // The answer window opens at the end of the first play of the target sound (rt counts from there).
   let firstPlay = false;
-  const playTarget = () => audio.playRecording(rec);
-  const playFirst = () => {
+  const playTarget = (delay = 0) => gate.play(
+    (delay ? new Promise((r) => setTimeout(r, delay)) : Promise.resolve()).then(() => (alive(app, s) ? audio.playRecording(rec) : null)),
+    (rec && rec.durationMs ? rec.durationMs : 0) + delay,
+  );
+  const playFirst = (delay = 0) => {
     if (firstPlay) return false;
     firstPlay = true;
-    Promise.resolve(playTarget()).catch(() => {}).then(() => timer.start());
+    playTarget(delay).then(() => timer.start());
     return true;
   };
   const replay = () => {
+    if (pausing) return;
     if (playFirst()) return;
     if (!resolved) timer.replay();
     playTarget();
@@ -635,11 +677,11 @@ function renderRound(app, s, round) {
     el.addEventListener('click', () => onTap(el, ch));
     return el;
   });
-  const correctEl = choiceEls[round.choices.findIndex((c) => c.correct)];
+  const choicesBox = h('div', { class: `choices n${choiceEls.length}` }, choiceEls);
 
   function onHeld(el, ch, pressAt) {
     if (!ch.correct || !alive(app, s)) return false;
-    if (!resolved) { onTap(el, ch, { helped: true, at: pressAt }); return true; }
+    if (!resolved) { if (gate.inert || pausing) return false; onTap(el, ch, { helped: true, at: pressAt }); return true; }
     // Already answered by this same press (OK on the remote answers on the way down): mark it.
     if (answer && !answer.helped && answer.pressAt >= pressAt) {
       answer.helped = true;
@@ -654,37 +696,63 @@ function renderRound(app, s, round) {
   function onTap(el, ch, how = {}) {
     if (!alive(app, s)) return;
     if (resolved) { if (ch.kind === 'word') speak(ch.word); return; }
+    // While the sound plays, during a cool-down and during a listen-first pause, a tap does nothing
+    // (and is not a wrong tap).
+    if (gate.inert || pausing) return;
+    const at = how.at ?? app.clock.now();
     if (ch.correct) {
       resolved = true;
-      const at = how.at ?? app.clock.now();
+      gate.stop();
+      const first = wrongs === 0;
       const m = timer.finish(at);
       s.timer = null;
-      const extra = { id: newId(), t: Date.now(), ses: s.record.id, ...timingFields(m, how.helped) };
+      const extra = { id: newId(), t: Date.now(), ses: s.record.id, ...timingFields(m, how.helped), nc: round.choices.length };
       if (wrongTaps.length) extra.wrong = wrongTaps;
+      if (guesses) extra.guesses = guesses;
+      if (pause) extra.lf = 1;
+      if (round.again) extra.again = 1;
       answer = { id: extra.id, pressAt: at, helped: !!how.helped };
-      app.progress = recordRound(app.progress, round.stage, round.target.id, wrongs === 0, app.today(), extra);
-      noteSessionRound(app, s, round.stage, wrongs === 0, extra.t);
-      el.classList.remove('glow');
-      el.classList.add('happy');
+      app.progress = recordRound(app.progress, round.stage, round.target.id, first, app.today(), extra);
+      noteSessionRound(app, s, round.stage, first, extra.t, false, { id: round.target.id, guessed: guesses > 0, pause, again: !!round.again });
       if (how.helped) showHelped(el);
       screen.classList.add('resolved');
       screen.dataset.rt = String(m.rt);
-      audio.tone('happy');
+      if (first) {
+        // Right first time: the full happy response.
+        el.classList.add('happy');
+        audio.tone('happy');
+      } else {
+        // Right after a wrong tap: a quiet check, no tone; the item comes back later in the lesson.
+        screen.dataset.late = '1';
+        quietCheck(el);
+      }
       if (ch.kind === 'word') setTimeout(() => alive(app, s) && speak(ch.word), 500);
       setTimeout(() => next(app, s), RESOLVE_DELAY);
       return;
     }
     wrongs += 1;
+    if (isQuickGuess({ wrong: true, at, activeAt: gate.activeAt })) {
+      guesses += 1;
+      screen.dataset.guesses = String(guesses);
+    }
     if (wrongTaps.length < MAX_WRONG_TAPS) {
       const tap = ch.kind === 'word' ? { w: ch.word } : { g: ch.grapheme };
       if (ch.soundId) tap.s = ch.soundId;
       wrongTaps.push(tap);
     }
+    screen.dataset.wrongs = String(wrongs);
     el.classList.remove('wiggle');
     void el.offsetWidth; // restart the animation
     el.classList.add('wiggle');
+    // No answer is ever shown: the sound plays again, the choices move to new places, and there is
+    // a short cool-down (longer with each wrong tap) while the sound is heard.
+    gate.coolDown(coolDownMs(wrongs));
     setTimeout(() => alive(app, s) && !resolved && playTarget(), 250);
-    if (wrongs >= 2) correctEl.classList.add('glow');
+    setTimeout(() => {
+      if (!alive(app, s) || resolved) return;
+      el.classList.remove('wiggle');
+      gate.reshuffle(app.rng);
+    }, reducedMotion() ? 0 : 520);
   }
 
   let lead;
@@ -706,17 +774,64 @@ function renderRound(app, s, round) {
       : `Listen, then ${TAP} the letter that makes this sound.`;
   }
 
+  const playArea = h('div', { class: 'play-area' }, h('div', { class: 'lead' }, lead), choicesBox);
+  const promptArea = h('div', { class: 'prompt-area' }, prompt(text), grownupHint());
   const screen = h('section', {
     class: `screen child round mode-${round.mode}`,
     'data-screen': 'round', 'data-stage': String(round.stage), 'data-mode': round.mode, 'data-target': round.target.id,
-    'data-position': round.position,
+    'data-position': round.position, 'data-choices': String(choiceEls.length),
   },
-  topbar(app, s),
-  h('div', { class: 'play-area' }, h('div', { class: 'lead' }, lead), h('div', { class: `choices n${choiceEls.length}` }, choiceEls)),
-  h('div', { class: 'prompt-area' }, prompt(text), grownupHint()));
+  topbar(app, s), playArea, promptArea);
+  if (round.again) screen.dataset.again = '1';
+  const gate = createListenGate({
+    screen, box: choicesBox, choices: () => choiceEls, now: () => app.clock.now(),
+    onActive: () => { if (firstPlay && !pausing) { timer.start(); screen.dataset.ready = '1'; } },
+  });
+  if (round.mode === 'see-letter') screen.dataset.ready = '1'; // nothing plays until the letter is pressed
   countStrayTaps(screen, s, '.choice, .lead-letter');
+
+  /**
+   * The listen-first pause: a calm big ear, the target sound twice, then the choices come back.
+   * Nothing to press; the time is not part of the answer time (the timer starts after it). A Stop
+   * dialog or the parent area holds it where it is.
+   */
+  async function listenFirst() {
+    pausing = true;
+    firstPlay = true; // the pause is the first play
+    screen.dataset.pause = '1';
+    playArea.classList.add('lf');
+    const card = h('div', { class: 'listen-first', 'data-testid': 'listen-first', role: 'status', 'aria-label': 'Listen first' },
+      h('span', { class: 'lf-ear', 'aria-hidden': 'true' }, '👂'));
+    playArea.append(card);
+    // The grown-up line (unless grown-up hints are turned off on this device).
+    const line = loadPrefs().hints ? h('p', { class: 'grownup-hint lf-hint', 'data-testid': 'listen-first-hint' },
+      h('span', { class: 'gh-tag' }, 'Grown-ups'), ' ', listenFirstLine(childName(app.settings))) : h('span');
+    promptArea.append(line);
+    log({ type: 'listen-first', target: round.target.id });
+    const held = () => !alive(app, s) || app.stopDialog;
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    for (let i = 0; i < LISTEN_FIRST_PLAYS; i++) {
+      await wait(i ? LISTEN_FIRST_GAP_MS : 500);
+      while (held()) { if (!app.lesson() || (app.lesson() !== s)) return; await wait(300); }
+      await playTarget();
+    }
+    await wait(400);
+    while (held()) { if (app.lesson() !== s) return; await wait(300); }
+    pausing = false;
+    delete screen.dataset.pause;
+    playArea.classList.remove('lf');
+    card.remove();
+    line.remove();
+    timer.start(); // the answer time starts now: the pause is not counted
+    screen.dataset.ready = '1';
+    log({ type: 'active' });
+    if (TV) choiceEls[0].focus({ preventScroll: true });
+  }
+
   mount(screen);
-  if (round.mode !== 'see-letter') setTimeout(() => alive(app, s) && playFirst(), 350);
+  // The choices are inert from the start until the first play has ended (it starts after a moment).
+  if (pause && rec) listenFirst();
+  else if (round.mode !== 'see-letter') playFirst(350);
 
   // Back from the parent area: the same round, with its sound again (the time away is not counted).
   s.resume = () => {
@@ -724,9 +839,13 @@ function renderRound(app, s, round) {
     setMode('child');
     s.timer = timer;
     mount(screen);
-    if (round.mode !== 'see-letter') setTimeout(() => alive(app, s) && (firstPlay ? playTarget() : playFirst()), 350);
+    if (pausing) return; // the listen-first pause carries on where it was
+    if (round.mode !== 'see-letter') { if (firstPlay) playTarget(350); else playFirst(350); }
   };
 }
+
+const reducedMotion = () => !!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+const log = (entry) => { if (globalThis.__fsLog) globalThis.__fsLog.push({ ...entry, t: Date.now() }); };
 
 /* ---------- wiggle break between blocks ---------- */
 
@@ -836,14 +955,19 @@ function readiness(app, s) {
       s.timer = null;
       const id = newId();
       result = { id, pressAt: at, helped: !!how.helped };
-      app.readiness = [...app.readiness, {
-        id, d: app.today(), pair: `${a.name}+${b.name}`, asked: word(plan.ask), chose: word(order), correct: order === plan.ask, at: Date.now(),
+      const correct = order === plan.ask;
+      const res = {
+        id, d: app.today(), pair: `${a.name}+${b.name}`, asked: word(plan.ask), chose: word(order), correct, at: Date.now(),
         ...timingFields(m, how.helped),
-      }];
+      };
+      // A wrong answer this soon after the question is a quick guess (js/guess.js).
+      if (isQuickGuess({ wrong: !correct, at, activeAt: timer.startAt ?? timer.shownAt })) res.guess = 1;
+      app.readiness = [...app.readiness, res];
       app.save('readiness');
-      row.classList.add('happy'); // whatever the child picks, the response is the same gentle one
+      // One try: the happy response only for the right answer; otherwise the same quiet check as a
+      // late answer (nothing scary, and the lesson moves on).
+      if (correct) { row.classList.add('happy'); audio.tone('happy'); } else quietCheck(row);
       if (how.helped) showHelped(row);
-      audio.tone('happy');
       setTimeout(() => next(app, s), 1800);
     };
     const rows = plan.rows.map((order) => {

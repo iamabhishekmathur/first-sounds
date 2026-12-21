@@ -2,7 +2,7 @@
 // "For grown-ups" card, the persistent hint line and the "Marked: with help" confirmation.
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { setup, newPage, url, open, seed, holdGate, answerRound, hist, GROUP1, FAMILY_CODE } from './helpers.mjs';
+import { setup, newPage, url, open, seed, holdGate, answerRound, hist, waitChoices, GROUP1, FAMILY_CODE } from './helpers.mjs';
 
 let env;
 before(async () => { env = await setup(); });
@@ -114,6 +114,7 @@ test('TV: OK on Stop opens the dialog on "Keep playing"; Back closes it and the 
   assert.equal(await page.getAttribute('[data-screen="round"]', 'data-target'), target, 'the same round');
   assert.notEqual(await focused(page), 'stop', 'focus back in the game');
   await page.evaluate(() => window.__advance(500));
+  await waitChoices(page);
   for (let i = 0; i < 4 && !(await page.evaluate((t) => document.activeElement.matches(`.choice[data-sound="${t}"]`), target)); i++) await page.keyboard.press('ArrowRight');
   await page.keyboard.press('Enter');
   await page.waitForSelector('.round.resolved');
@@ -138,6 +139,7 @@ test('TV: the next round waits while the dialog is open (opened just after an an
   await page.keyboard.press('Enter');
   await page.waitForSelector('[data-screen="round"]:not(.resolved)');
   const target = await page.getAttribute('[data-screen="round"]', 'data-target');
+  await waitChoices(page);
   for (let i = 0; i < 4 && !(await page.evaluate((t) => document.activeElement.matches(`.choice[data-sound="${t}"]`), target)); i++) await page.keyboard.press('ArrowRight');
   await page.keyboard.press('Enter');
   await page.waitForSelector('.round.resolved');
@@ -158,6 +160,7 @@ for (const [reason, testid] of [['tired', 'end-tired'], ['interrupted', 'end-int
     await page.keyboard.press('Enter');
     await page.waitForSelector('[data-screen="round"]:not(.resolved)');
     const target = await page.getAttribute('[data-screen="round"]', 'data-target');
+    await waitChoices(page);
     for (let i = 0; i < 4 && !(await page.evaluate((t) => document.activeElement.matches(`.choice[data-sound="${t}"]`), target)); i++) await page.keyboard.press('ArrowRight');
     await page.keyboard.press('Enter');
     await page.waitForSelector('[data-screen="round"]:not(.resolved)');
@@ -403,6 +406,7 @@ test('the help mark says "Marked: with help" (TV hold OK, and touch press and ho
   await page.keyboard.press('Enter');
   await page.waitForSelector('[data-screen="round"]:not(.resolved)');
   const target = await page.getAttribute('[data-screen="round"]', 'data-target');
+  await waitChoices(page);
   for (let i = 0; i < 4 && !(await page.evaluate((t) => document.activeElement.matches(`.choice[data-sound="${t}"]`), target)); i++) await page.keyboard.press('ArrowRight');
   await page.keyboard.down('Enter');
   await page.waitForSelector('[data-testid="helped-label"]', { timeout: 3000 });
